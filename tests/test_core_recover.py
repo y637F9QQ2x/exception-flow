@@ -464,6 +464,18 @@ def test_classify_personality(name, kind):
     assert classify_personality(name) == kind
 
 
+@pytest.mark.parametrize(
+    "name,kind",
+    [
+        (".refptr.__gxx_personality_seh0", "gcc"),
+        (".refptr.__gcc_personality_v0", "gcc"),
+        (".refptr.__gxx_personality_sj0", "incompatible"),
+    ],
+)
+def test_classify_personality_dot_refptr(name, kind):
+    assert classify_personality(name) == kind
+
+
 def test_regions_from_unwind_map():
     unwind = [UnwindMapEntry(-1, 0x5000), UnwindMapEntry(0, 0), UnwindMapEntry(1, 0x5100, UW4_DTOR_WITH_OBJ, 0x40),
               UnwindMapEntry(-1, 0, UW4_NO_UW)]  # fmt: skip

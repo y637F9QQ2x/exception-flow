@@ -220,7 +220,7 @@ INCOMPATIBLE_PERSONALITIES = frozenset({
 def classify_personality(name: str | None) -> str:
     """``gcc`` (reads a GCC LSDA), ``incompatible`` or ``unknown`` for a personality routine name."""
     base = normalize_symbol_name(name)
-    for prefix in ("dw.ref.", "refptr."):
+    for prefix in ("dw.ref.", ".refptr.", "refptr."):
         if base.startswith(prefix):
             base = normalize_symbol_name(base[len(prefix) :])
     if base in GCC_COMPATIBLE_PERSONALITIES:
