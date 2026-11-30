@@ -1,0 +1,642 @@
+"""Turn parsed exception metadata into :class:`~.models.TryRegion` lists.
+
+Also holds the small, pure helpers the adapter uses to recognise handler
+routines by name and to pick immediate operands out of x86 code.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Callable, Iterable, Mapping, Sequence
+
+from .cxx_eh import UW4_NO_UW, FuncInfo, IPStateEntry, TryBlockMap
+from .demangle import catch_declarator, pretty_rtti_name
+from .eh_frame import LSDA
+from .flow import chain_runs
+from .models import Handler, TryRegion
+from .seh_x86 import ScopeEntry
+from .unwind_x64 import CScopeRecord
+
+__all__ = [
+    "GCC_COMPATIBLE_PERSONALITIES",
+    "INCOMPATIBLE_PERSONALITIES",
+    "MAX_LSDA_HANDLERS",
+    "MAX_X86_SITES",
+    "X86Site",
+    "branch_target",
+    "branch_target_arm64",
+    "classify_handler_name",
+    "classify_personality",
+    "classify_x86_handler_name",
+    "function_starts",
+    "imm32_before",
+    "immediate_sites",
+    "normalize_symbol_name",
+    "pretty_rtti_name",
+    "regions_from_c_scope_table",
+    "regions_from_funcinfo",
+    "regions_from_lsda",
+    "regions_from_scope_entries",
+    "regions_from_unwind_map",
+    "scan_x86_sites",
+    "state_ranges",
+    "stub_owner",
+    "summarize",
+    "try_block_handlers",
+]
+
+MAX_LSDA_HANDLERS = 0x40000
+MAX_X86_SITES = 0x40000
+
+_PUSH_CALL = re.compile(rb"(?=\x68(.{4})\xe8(.{4}))", re.DOTALL)
+_PUSH_PUSH = re.compile(rb"(?=\x68(.{4})\x68(.{4}))", re.DOTALL)
+_MOV_JMP = re.compile(rb"(?=\xb8(.{4})(?:\xe9(.{4})|\xeb(.)|\xff\x25(.{4})))", re.DOTALL)
+_IMMEDIATE = re.compile(rb"(?=[\x68\xb8](.{4}))", re.DOTALL)
+_FS0_ACCESS = (b"\x64\xa1\x00\x00\x00\x00", b"\x64\xff\x35\x00\x00\x00\x00")
+
+
+@dataclass(frozen=True)
+class X86Site:
+    """An instruction that hands an EH table to a 32-bit handler.
+
+    ``site`` is the address of the ``push imm32``/``mov eax, imm32`` and
+    ``table`` its immediate (scope table or FuncInfo address).  ``kind`` is
+    ``eh3``, ``eh4``, ``cxx3`` or ``seh`` (a scope table whose routine is not
+    known yet: the caller decides EH3 or EH4 from the table); ``handler`` is
+    the routine or helper the table is passed to, when known.
+    """
+
+    kind: str
+    site: int
+    table: int
+    handler: int | None = field(default=None, compare=False)
+
+
+def _u32(raw: bytes) -> int:
+    return int.from_bytes(raw, "little")
+
+
+def _s32(raw: bytes) -> int:
+    return int.from_bytes(raw, "little", signed=True)
+
+
+def scan_x86_sites(
+    code: bytes,
+    code_addr: int,
+    targets: Mapping[int, str],
+    *,
+    max_sites: int = MAX_X86_SITES,
+    candidates: Iterable[int] = (),
+    funcinfo_at: Callable[[int], bool] | None = None,
+) -> list[X86Site]:
+    """Find the instructions that pass EH tables to handler routines.
+
+    ``targets`` maps handler/helper addresses (and import slots) to the kinds
+    returned by :func:`classify_x86_handler_name`; ``candidates`` are routines
+    known to be SEH handlers of an undetermined kind (SafeSEH entries, helpers
+    found by their code); ``funcinfo_at(address)`` says whether a ``FuncInfo``
+    magic number is stored there.  Recognised sequences:
+
+    * ``push table; call helper`` (``68 imm32 E8 rel32``) for ``__SEH_prolog4[_GS]``/``__SEH_prolog``;
+    * ``push table; push handler`` (``68 imm32 68 imm32``), the handler known or a
+      candidate, or followed by an ``fs:[0]`` access that installs it;
+    * ``mov eax, FuncInfo`` followed by ``jmp rel32``, ``jmp rel8`` or ``jmp [slot]``
+      to ``__CxxFrameHandler3`` - or to anything when ``funcinfo_at`` confirms the
+      FuncInfo magic number.
+    """
+    found: dict[tuple[str, int, int], X86Site] = {}
+    maybe = set(candidates)
+
+    def add(kind: str, site: int, table: int, handler: int | None) -> None:
+        found.setdefault((kind, site, table), X86Site(kind, site, table, handler))
+
+    for match in _PUSH_CALL.finditer(code):
+        target = (code_addr + match.start() + 10 + _s32(match.group(2))) & 0xFFFFFFFF
+        kind = targets.get(target)
+        if kind in ("eh3", "eh4"):
+            add(kind, code_addr + match.start(), _u32(match.group(1)), target)
+        elif target in maybe:
+            add("seh", code_addr + match.start(), _u32(match.group(1)), target)
+        if len(found) > max_sites:
+            break
+    for match in _PUSH_PUSH.finditer(code):
+        handler = _u32(match.group(2))
+        kind = targets.get(handler)
+        site = code_addr + match.start()
+        if kind in ("eh3", "eh4"):
+            add(kind, site, _u32(match.group(1)), handler)
+        elif handler in maybe or code[match.start() + 10 : match.start() + 17].startswith(_FS0_ACCESS):
+            add("seh", site, _u32(match.group(1)), handler)
+        if len(found) > max_sites:
+            break
+    for match in _MOV_JMP.finditer(code):
+        start = match.start()
+        if match.group(2) is not None:
+            target = (code_addr + start + 10 + _s32(match.group(2))) & 0xFFFFFFFF
+        elif match.group(3) is not None:
+            target = (code_addr + start + 7 + int.from_bytes(match.group(3), "little", signed=True)) & 0xFFFFFFFF
+        else:
+            target = _u32(match.group(4))  # the import slot
+        info = _u32(match.group(1))
+        if targets.get(target) == "cxx3" or (funcinfo_at is not None and funcinfo_at(info)):
+            add("cxx3", code_addr + start, info, target)
+        if len(found) > max_sites:
+            break
+    return sorted(found.values(), key=lambda site: (site.site, site.kind, site.table))[:max_sites]
+
+
+def immediate_sites(code: bytes, code_addr: int, wanted: Iterable[int] | None = None) -> dict[int, list[int]]:
+    """Addresses of ``push imm32``/``mov eax, imm32`` instructions, keyed by immediate.
+
+    With ``wanted``, only those immediates are collected.
+    """
+    keep = None if wanted is None else set(wanted)
+    sites: dict[int, list[int]] = {}
+    for match in _IMMEDIATE.finditer(code):
+        value = _u32(match.group(1))
+        if keep is None or value in keep:
+            sites.setdefault(value, []).append(code_addr + match.start())
+    return sites
+
+
+def stub_owner(sites: Mapping[int, list[int]], stub_site: int, max_back: int = 96) -> int | None:
+    """Site of the instruction that references the ``__ehhandler$`` stub ending at ``stub_site``.
+
+    x86 C++ functions register a small stub that loads their FuncInfo; the stub
+    starts at most ``max_back`` bytes before the ``mov eax, FuncInfo``.  The
+    nearest start whose address is used as an immediate elsewhere wins.
+    """
+    for back in range(0, max_back + 1):
+        users = sites.get(stub_site - back)
+        if users:
+            outside = [user for user in users if not stub_site - back <= user <= stub_site]
+            if outside:
+                return min(outside)
+    return None
+
+
+_STDCALL_SUFFIX = re.compile(r"@\d+$")
+_PREFIXES = ("j_", "__imp_", "_imp_", "imp_")
+
+
+def normalize_symbol_name(name: str | None) -> str:
+    """Lower-case a symbol name without thunk/import prefixes, underscores or ``@N``."""
+    if not name:
+        return ""
+    text = name.strip()
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _PREFIXES:
+            if text.startswith(prefix):
+                text = text[len(prefix) :]
+                changed = True
+        stripped = text.lstrip("_")
+        if stripped != text:
+            text = stripped
+            changed = True
+    return _STDCALL_SUFFIX.sub("", text).lower()
+
+
+_GNU_SEH_NAMES = frozenset({
+    "gxx_personality_seh0", "gcc_personality_seh0", "gcc_specific_handler", "rust_eh_personality",
+    "gnat_personality_seh0", "gdc_personality_seh0", "objc_personality_seh0", "gnu_objc_personality_seh0",
+})  # fmt: skip
+
+GCC_COMPATIBLE_PERSONALITIES = frozenset({
+    "gxx_personality_v0", "gcc_personality_v0", "objc_personality_v0", "gnu_objc_personality_v0",
+    "gxx_personality_seh0", "gcc_personality_seh0", "rust_eh_personality", "gnat_personality_v0",
+    "gdc_personality_v0", "gccgo_personality_v0", "d_eh_personality", "objc_personality_seh0",
+})  # fmt: skip
+"""Personality routines (normalised) that read the GCC/Itanium LSDA layout."""
+
+INCOMPATIBLE_PERSONALITIES = frozenset({
+    "dmd_personality_v0", "gxx_personality_sj0", "gcc_personality_sj0", "objc_personality_sj0",
+})  # fmt: skip
+"""Personality routines whose language data is not a GCC LSDA (DMD, SjLj call-site tables)."""
+
+
+def classify_personality(name: str | None) -> str:
+    """``gcc`` (reads a GCC LSDA), ``incompatible`` or ``unknown`` for a personality routine name."""
+    base = normalize_symbol_name(name)
+    for prefix in ("dw.ref.", "refptr."):
+        if base.startswith(prefix):
+            base = normalize_symbol_name(base[len(prefix) :])
+    if base in GCC_COMPATIBLE_PERSONALITIES:
+        return "gcc"
+    if base in INCOMPATIBLE_PERSONALITIES:
+        return "incompatible"
+    return "unknown"
+
+
+def classify_handler_name(name: str | None) -> str:
+    """Language handler kind of an x64/ARM64 handler routine.
+
+    ``seh`` (``__C_specific_handler``, ``__GSHandlerCheck_SEH``: data is a scope
+    table), ``cxx3`` (``__CxxFrameHandler3``/``2``, ``__GSHandlerCheck_EH``: data
+    is a FuncInfo RVA), ``cxx4`` (``__CxxFrameHandler4``,
+    ``__GSHandlerCheck_EH4``: data is a FuncInfo4 RVA), ``gnu-seh``
+    (``__gxx_personality_seh0`` and the other MinGW/windows-gnu personalities:
+    data is a GCC LSDA), ``gs`` (``__GSHandlerCheck``) or ``unknown``.
+    """
+    base = normalize_symbol_name(name)
+    if base in ("c_specific_handler", "c_specific_handler_noexcept", "gshandlercheck_seh", "gshandlercheck_seh_noexcept"):
+        return "seh"
+    if base in ("cxxframehandler4", "gshandlercheck_eh4"):
+        return "cxx4"
+    if base in ("cxxframehandler3", "cxxframehandler2", "cxxframehandler", "gshandlercheck_eh"):
+        return "cxx3"
+    if base in _GNU_SEH_NAMES:
+        return "gnu-seh"
+    if base == "gshandlercheck":
+        return "gs"
+    return "unknown"
+
+
+def classify_x86_handler_name(name: str | None) -> str:
+    """Kind of a 32-bit handler routine or prolog helper.
+
+    ``eh3`` (``_except_handler3``, VC7 ``__SEH_prolog``), ``eh4``
+    (``_except_handler4``, ``__SEH_prolog4[_GS]``), ``cxx3``
+    (``__CxxFrameHandler3``), ``eh4_common`` (``_except_handler4_common``, the
+    dynamic-CRT routine that the local ``_except_handler4`` stub calls - the
+    stub, not this routine, is what functions register) or ``unknown``.
+    """
+    base = normalize_symbol_name(name)
+    if base in ("except_handler3", "seh_prolog"):
+        return "eh3"
+    if base in ("except_handler4", "seh_prolog4", "seh_prolog4_gs"):
+        return "eh4"
+    if base in ("cxxframehandler3", "cxxframehandler2", "cxxframehandler"):
+        return "cxx3"
+    if base == "except_handler4_common":
+        return "eh4_common"
+    return "unknown"
+
+
+def imm32_before(code: bytes, ref_offset: int, opcodes: bytes = b"\x68") -> int | None:
+    """The imm32 of a ``push imm32`` (or other one-byte-opcode ``op imm32``) ending at ``ref_offset``."""
+    if not 5 <= ref_offset <= len(code):
+        return None
+    if code[ref_offset - 5] not in opcodes:
+        return None
+    return int.from_bytes(code[ref_offset - 4 : ref_offset], "little")
+
+
+def branch_target(code: bytes, address: int, x64: bool) -> tuple[str, int] | None:
+    """Decode a thunk at ``address``: ``("slot", ptr)`` for ``jmp [mem]``, ``("jump", target)`` for ``jmp rel``."""
+    if len(code) >= 6 and code[0] == 0xFF and code[1] == 0x25:
+        value = int.from_bytes(code[2:6], "little", signed=x64)
+        return ("slot", (address + 6 + value) & 0xFFFFFFFFFFFFFFFF if x64 else value & 0xFFFFFFFF)
+    if len(code) >= 7 and code[0] == 0x48 and code[1] == 0xFF and code[2] == 0x25 and x64:
+        value = int.from_bytes(code[3:7], "little", signed=True)
+        return ("slot", (address + 7 + value) & 0xFFFFFFFFFFFFFFFF)
+    mask = 0xFFFFFFFFFFFFFFFF if x64 else 0xFFFFFFFF
+    if len(code) >= 5 and code[0] == 0xE9:
+        return ("jump", (address + 5 + int.from_bytes(code[1:5], "little", signed=True)) & mask)
+    if len(code) >= 2 and code[0] == 0xEB:
+        return ("jump", (address + 2 + int.from_bytes(code[1:2], "little", signed=True)) & mask)
+    return None
+
+
+def _sign_extend(value: int, bits: int) -> int:
+    return value - (1 << bits) if value & (1 << (bits - 1)) else value
+
+
+def branch_target_arm64(code: bytes, address: int) -> tuple[str, int] | None:
+    """Decode an ARM64 thunk: ``b target`` or ``adrp xN, page; ldr xN, [xN, #off]; br xN``."""
+    if len(code) < 4:
+        return None
+    first = int.from_bytes(code[0:4], "little")
+    mask = 0xFFFFFFFFFFFFFFFF
+    if first & 0xFC000000 == 0x14000000:
+        return ("jump", (address + 4 * _sign_extend(first & 0x3FFFFFF, 26)) & mask)
+    if len(code) < 12 or first & 0x9F000000 != 0x90000000:
+        return None
+    second = int.from_bytes(code[4:8], "little")
+    third = int.from_bytes(code[8:12], "little")
+    register = first & 0x1F
+    if second & 0xFFC00000 != 0xF9400000 or (second >> 5) & 0x1F != register or second & 0x1F != register:
+        return None
+    if third & 0xFFFFFC1F != 0xD61F0000 or (third >> 5) & 0x1F != register:
+        return None
+    immediate = _sign_extend(((first >> 5) & 0x7FFFF) << 2 | (first >> 29) & 0x3, 21) << 12
+    page = ((address & ~0xFFF) + immediate) & mask
+    return ("slot", (page + ((second >> 10) & 0xFFF) * 8) & mask)
+
+
+# ------------------------------------------------------------------ regions
+
+
+def regions_from_c_scope_table(
+    records: Sequence[CScopeRecord], image_base: int, function_addr: int | None = None, source: str = "x64-seh"
+) -> list[TryRegion]:
+    """One region per ``__C_specific_handler`` scope record; ``state`` is the record index."""
+    regions = []
+    for index, record in enumerate(records):
+        if record.is_finally:
+            handler = Handler(image_base + record.handler, "finally")
+        else:
+            filter_addr = None if record.filter_rva is None else image_base + record.filter_rva
+            handler = Handler(image_base + record.target, "except", None, filter_addr)
+        regions.append(TryRegion(image_base + record.begin, image_base + record.end, [handler], source, function_addr, index))
+    return regions
+
+
+def _scope_chain(entries: Sequence[ScopeEntry], level: int) -> set[int]:
+    """``level`` and every level that encloses it."""
+    chain: set[int] = set()
+    current = level
+    while 0 <= current < len(entries) and current not in chain:
+        chain.add(current)
+        current = entries[current].enclosing_level
+    return chain
+
+
+def regions_from_scope_entries(
+    entries: Sequence[ScopeEntry],
+    function_start: int,
+    function_end: int,
+    source: str,
+    *,
+    runs: Sequence[tuple[int, int, int]] | None = None,
+    function_addr: int | None = None,
+    unattributed: bool = False,
+) -> list[TryRegion]:
+    """Regions of an x86 scope table.
+
+    x86 tables carry no address ranges.  With ``runs`` (the try-level runs of
+    the owning function, see :func:`.flow.propagate_states`) each level gets
+    the code where it or a level it encloses is active, as nested scope chains
+    work.  Without them - or for a level the code never enters - the level is
+    attributed to the whole function and flagged ``approximate``;
+    ``unattributed`` tables get the empty range of the instruction using them.
+    """
+    owner = function_start if function_addr is None else function_addr
+    chains = [_scope_chain(entries, level) for level in range(len(entries))]
+    regions = []
+    for level, entry in enumerate(entries):
+        if entry.is_finally:
+            handler = Handler(entry.handler_addr, "finally")
+        else:
+            handler = Handler(entry.handler_addr, "except", None, entry.filter_addr)
+        enclosing = entry.enclosing_level if 0 <= entry.enclosing_level < len(entries) else None
+        if unattributed:
+            regions.append(TryRegion(function_start, function_start, [handler], source, None, level,
+                                     flags=("unattributed",), enclosing=enclosing))  # fmt: skip
+            continue
+        ranges = (
+            chain_runs(runs, lambda state, level=level: 0 <= state < len(chains) and level in chains[state])
+            if runs
+            else []
+        )
+        if not ranges:
+            regions.append(TryRegion(function_start, function_end, [handler], source, owner, level, flags=("approximate",),
+                                     enclosing=enclosing))  # fmt: skip
+            continue
+        for start, end in ranges:
+            regions.append(TryRegion(start, end, [handler], source, owner, level, enclosing=enclosing))
+    return regions
+
+
+def state_ranges(
+    entries: Sequence[IPStateEntry], chunk_end: Callable[[int], int | None] | None = None
+) -> list[tuple[int, int, int]]:
+    """``(start, end, state)`` runs of an IP-to-state map (RVAs).
+
+    Each entry lasts until the next one; a run is also cut at the end of the
+    code chunk (function or funclet) containing its start when ``chunk_end``
+    knows it.  The last entry needs ``chunk_end`` to get an end.
+    """
+    ordered = sorted(entries, key=lambda entry: entry.ip)
+    runs = []
+    for index, entry in enumerate(ordered):
+        following = ordered[index + 1].ip if index + 1 < len(ordered) else None
+        if following is not None and following <= entry.ip:
+            continue  # a later entry for the same address wins
+        limit = chunk_end(entry.ip) if chunk_end is not None else None
+        candidates = [value for value in (following, limit) if value is not None and value > entry.ip]
+        if not candidates:
+            continue
+        runs.append((entry.ip, min(candidates), entry.state))
+    return runs
+
+
+def try_block_handlers(
+    block: TryBlockMap, image_base: int, type_namer: Callable[[str | None], str | None] = pretty_rtti_name
+) -> list[Handler]:
+    """The catch clauses of a try block, with declarators, catch-object offsets and continuations."""
+    handlers = []
+    for item in block.handlers:
+        address = image_base + item.handler_addr
+        details = {
+            "object_offset": item.catch_obj_offset or None,
+            "frame_offset": item.frame_offset,
+            "continuations": tuple(image_base + value for value in item.continuations),
+        }
+        if item.is_catch_all:
+            handlers.append(Handler(address, "catch_all", **details))  # type: ignore[arg-type]
+        else:
+            name = catch_declarator(type_namer(item.type_rtti_name), item.adjectives)
+            handlers.append(Handler(address, "catch", name, **details))  # type: ignore[arg-type]
+    return handlers
+
+
+def _funcinfo_flags(info: FuncInfo) -> tuple[str, ...]:
+    return tuple(flag for flag, on in (("ehs", info.ehs), ("noexcept", info.noexcept)) if on)
+
+
+def _funcinfo_runs(
+    info: FuncInfo,
+    chunk_end: Callable[[int], int | None] | None,
+    state_runs: Sequence[tuple[int, int, int]] | None,
+    image_base: int,
+) -> list[tuple[int, int, int]]:
+    if info.ip_to_state:
+        return [(image_base + start, image_base + end, state) for start, end, state in state_ranges(info.ip_to_state, chunk_end)]
+    return list(state_runs or [])
+
+
+def regions_from_funcinfo(
+    info: FuncInfo,
+    *,
+    image_base: int = 0,
+    function_addr: int | None = None,
+    function_range: tuple[int, int] | None = None,
+    chunk_end: Callable[[int], int | None] | None = None,
+    state_runs: Sequence[tuple[int, int, int]] | None = None,
+    type_namer: Callable[[str | None], str | None] = pretty_rtti_name,
+) -> list[TryRegion]:
+    """Regions of a C++ FuncInfo.
+
+    With an IP-to-state map (x64, ARM64) - or ``state_runs`` recovered from
+    the code (x86, virtual addresses) - each try block yields one region per
+    contiguous run of code whose state is in ``[try_low, try_high]``.  Without
+    either, each try block is attributed to ``function_range`` and flagged
+    ``approximate``.  ``state`` is the block's ``try_low``.  Handler and type
+    addresses are RVAs on x64, so ``image_base`` is added; pass 0 for x86
+    virtual addresses.
+    """
+    source = "msvc-fh4" if info.version == 4 else "msvc-fh3"
+    flags = _funcinfo_flags(info)
+    regions: list[TryRegion] = []
+    runs = _funcinfo_runs(info, chunk_end, state_runs, image_base)
+    for block in info.try_blocks:
+        handlers = try_block_handlers(block, image_base, type_namer)
+        ranges = chain_runs(runs, block.covers) if runs else []
+        if ranges:
+            for start, end in ranges:
+                regions.append(TryRegion(start, end, list(handlers), source, function_addr, block.try_low, flags=flags))
+        elif function_range is not None:
+            regions.append(
+                TryRegion(function_range[0], function_range[1], handlers, source, function_addr, block.try_low,
+                          flags=flags + ("approximate",))  # fmt: skip
+            )
+    return regions
+
+
+def _unwind_chain(info: FuncInfo, state: int) -> set[int]:
+    chain: set[int] = set()
+    current = state
+    while 0 <= current < len(info.unwind_map) and current not in chain:
+        chain.add(current)
+        current = info.unwind_map[current].to_state
+    return chain
+
+
+def regions_from_unwind_map(
+    info: FuncInfo,
+    *,
+    image_base: int = 0,
+    function_addr: int | None = None,
+    function_range: tuple[int, int] | None = None,
+    chunk_end: Callable[[int], int | None] | None = None,
+    state_runs: Sequence[tuple[int, int, int]] | None = None,
+) -> list[TryRegion]:
+    """``cleanup`` regions for the unwind actions (destructors and unwind funclets) of a C++ FuncInfo.
+
+    The action of state ``s`` runs when an exception unwinds through code in
+    state ``s`` or in any state whose unwind chain passes through ``s``.  For
+    FuncInfo4 ``DtorWithObj``/``DtorWithPtrToObj`` entries the handler is the
+    destructor and ``object_offset`` the object's frame offset.
+    """
+    source = "msvc-fh4" if info.version == 4 else "msvc-fh3"
+    flags = _funcinfo_flags(info)
+    runs = _funcinfo_runs(info, chunk_end, state_runs, image_base)
+    chains = [_unwind_chain(info, state) for state in range(len(info.unwind_map))]
+    regions: list[TryRegion] = []
+    for state, entry in enumerate(info.unwind_map):
+        if not entry.action or entry.kind == UW4_NO_UW:
+            continue
+        handler = Handler(image_base + entry.action, "cleanup", object_offset=entry.object_offset)
+        ranges = (
+            chain_runs(runs, lambda current, state=state: 0 <= current < len(chains) and state in chains[current])
+            if runs
+            else []
+        )
+        if ranges:
+            for start, end in ranges:
+                regions.append(TryRegion(start, end, [handler], source, function_addr, state, flags=flags))
+        elif function_range is not None:
+            regions.append(
+                TryRegion(function_range[0], function_range[1], [handler], source, function_addr, state,
+                          flags=flags + ("approximate",))  # fmt: skip
+            )
+    return regions
+
+
+def regions_from_lsda(
+    lsda: LSDA,
+    *,
+    function_addr: int | None = None,
+    include_cleanups: bool = False,
+    type_name: Callable[[int, bool], str | None] | None = None,
+    max_handlers: int = MAX_LSDA_HANDLERS,
+    source: str = "dwarf-lsda",
+    personality: str | None = None,
+    catch_blocks: Mapping[int, int] | None = None,
+) -> list[TryRegion]:
+    """One region per call site that has a landing pad and (unless ``include_cleanups``) a catch.
+
+    Handlers point at the landing pad, where control arrives before the
+    selector picks a catch clause, unless ``catch_blocks`` maps the clause's
+    type filter to the catch block found behind the pad (the pad is then kept
+    in ``landing_pad``).  ``type_name(value, indirect)`` names a type-table
+    entry; ``state`` is the call-site index.
+    """
+    regions: list[TryRegion] = []
+    budget = max_handlers
+    blocks = catch_blocks or {}
+
+    def name_of(value: int | None) -> str | None:
+        if type_name is None or value is None:
+            return None
+        return type_name(value, lsda.ttype_indirect)
+
+    for index, site in enumerate(lsda.call_sites):
+        pad = site.landing_pad_addr
+        if pad is None or site.length == 0:
+            continue
+        handlers: list[Handler] = []
+        actions = lsda.actions_for(site)
+        if not actions and include_cleanups:
+            handlers.append(Handler(pad, "cleanup"))
+        for action in actions:
+            if action.type_filter > 0:
+                value = lsda.type_entry(action.type_filter)
+                target = blocks.get(action.type_filter, pad)
+                landing = pad if target != pad else None
+                if value == 0:
+                    handlers.append(Handler(target, "catch_all", landing_pad=landing))
+                else:
+                    handlers.append(Handler(target, "catch", name_of(value), landing_pad=landing))
+            elif action.type_filter < 0:
+                allowed = tuple(name_of(value) or f"{value:#x}" for value in lsda.spec_types(action.type_filter))
+                handlers.append(Handler(pad, "exception_spec", spec_types=allowed))
+            elif include_cleanups:
+                handlers.append(Handler(pad, "cleanup"))
+        if not handlers:
+            continue
+        budget -= len(handlers)
+        if budget < 0:
+            break
+        regions.append(TryRegion(site.start_addr, site.end_addr, handlers, source, function_addr, index, personality))
+    return regions
+
+
+_FUNCLET_SEH = ("x64-seh", "arm64-seh")
+_MSVC = ("msvc-fh3", "msvc-fh4")
+
+
+def function_starts(regions: Iterable[TryRegion]) -> list[int]:
+    """Handler addresses that begin separate functions (funclets).
+
+    x64/ARM64 SEH filters and ``__finally`` handlers, MSVC C++ catch blocks
+    and MSVC unwind actions (destructor funclets) are funclets; ``__except``
+    blocks, x86 SEH code and DWARF landing pads live inside their parent
+    function and are not included.
+    """
+    starts: set[int] = set()
+    for region in regions:
+        for handler in region.handlers:
+            if region.source in _FUNCLET_SEH:
+                if handler.filter_addr is not None:
+                    starts.add(handler.filter_addr)
+                if handler.kind == "finally":
+                    starts.add(handler.addr)
+            elif region.source in _MSVC and handler.kind in ("catch", "catch_all", "cleanup"):
+                starts.add(handler.addr)
+    return sorted(starts)
+
+
+def summarize(regions: Iterable[TryRegion]) -> dict[str, int]:
+    """Counts per source and per handler kind (keys like ``source:x64-seh`` and ``kind:catch``)."""
+    counts: dict[str, int] = {}
+    for region in regions:
+        key = f"source:{region.source or 'unknown'}"
+        counts[key] = counts.get(key, 0) + 1
+        for handler in region.handlers:
+            key = f"kind:{handler.kind}"
+            counts[key] = counts.get(key, 0) + 1
+    return dict(sorted(counts.items()))
