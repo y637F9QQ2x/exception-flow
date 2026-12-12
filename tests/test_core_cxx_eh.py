@@ -38,17 +38,18 @@ from exception_flow.core.reader import ByteReader
 BASE = 0x400000
 
 
-def net(value: int) -> bytes:
-    """Independent transcription of ``getNETencoded`` from MSVC's ehdata4_export.h."""
-    if value < 128:
-        return bytes(((value << 1) & 0xFF,))
-    if value < 128 * 128:
-        return bytes((((value << 2) + 1) & 0xFF, (value >> 6) & 0xFF))
-    if value < 128 * 128 * 128:
-        return bytes((((value << 3) + 3) & 0xFF, (value >> 5) & 0xFF, (value >> 13) & 0xFF))
-    if value < 128 * 128 * 128 * 128:
-        return bytes((((value << 4) + 7) & 0xFF, (value >> 4) & 0xFF, (value >> 12) & 0xFF, (value >> 20) & 0xFF))
-    return bytes((15, value & 0xFF, (value >> 8) & 0xFF, (value >> 16) & 0xFF, (value >> 24) & 0xFF))
+def fh4(value: int) -> bytes:
+    """Reference encoding of a FuncInfo4 integer, built bit by bit for the tests.
+
+    A value of up to 7, 14, 21 or 28 bits takes 1-4 little-endian bytes: the
+    value's bits, then a zero bit, then (bytes - 1) one bits at the bottom.
+    Anything larger is the byte 0x0F followed by the plain 32-bit value.
+    """
+    for size in (1, 2, 3, 4):
+        if value < 2 ** (7 * size):
+            bits = format(value, f"0{7 * size}b") + "0" + "1" * (size - 1)
+            return int(bits, 2).to_bytes(size, "little")
+    return bytes((0x0F,)) + value.to_bytes(4, "little")
 
 
 def td(name: bytes, pointer: int) -> bytes:
@@ -252,7 +253,7 @@ FH4_VECTORS = [
 
 @pytest.mark.parametrize("value,expected", FH4_VECTORS)
 def test_fh4_compressed_integers(value, expected):
-    assert encode_fh4_uint(value).hex() == expected == net(value).hex()
+    assert encode_fh4_uint(value).hex() == expected == fh4(value).hex()
     reader = ByteReader(bytes.fromhex(expected) + b"\xaa")
     assert read_fh4_uint(reader) == value and reader.remaining == 1
 
@@ -285,7 +286,7 @@ def fh4_image(*, header: int = FI4_UNWIND_MAP | FI4_TRY_BLOCK_MAP | FI4_EHS, sta
     image = bytearray(0x400)
     info = bytes((header,))
     if header & FI4_BBT:
-        info += net(3)
+        info += fh4(3)
     if header & FI4_UNWIND_MAP:
         info += struct.pack("<i", 0x200)
     if header & FI4_TRY_BLOCK_MAP:
@@ -295,29 +296,29 @@ def fh4_image(*, header: int = FI4_UNWIND_MAP | FI4_TRY_BLOCK_MAP | FI4_EHS, sta
     else:
         info += struct.pack("<i", 0x300)
     if header & FI4_IS_CATCH:
-        info += net(0x48)
+        info += fh4(0x48)
     image[0x100 : 0x100 + len(info)] = info
     # UWMap4: 4 entries; entry starts are 0x201, 0x202, 0x208, 0x20E (after the 1-byte count)
-    uw = net(4)
-    uw += net((1 << 2) | 0)  # state 0 -> -1, NoUW
-    uw += net((1 << 2) | 1) + struct.pack("<i", 0x5000) + net(0x20)  # state 1 -> 0, DtorWithObj
-    uw += net((6 << 2) | 2) + struct.pack("<i", 0x5010) + net(0x28)  # state 2 -> 1, DtorWithPtrToObj
-    uw += net((0xE << 2) | 3) + struct.pack("<i", 0x5020)  # state 3 -> -1, RVA
+    uw = fh4(4)
+    uw += fh4((1 << 2) | 0)  # state 0 -> -1, NoUW
+    uw += fh4((1 << 2) | 1) + struct.pack("<i", 0x5000) + fh4(0x20)  # state 1 -> 0, DtorWithObj
+    uw += fh4((6 << 2) | 2) + struct.pack("<i", 0x5010) + fh4(0x28)  # state 2 -> 1, DtorWithPtrToObj
+    uw += fh4((0xE << 2) | 3) + struct.pack("<i", 0x5020)  # state 3 -> -1, RVA
     image[0x200 : 0x200 + len(uw)] = uw
     # TryBlockMap4: 1 block, states 1..2, catches to 3
-    tm = net(1) + net(1) + net(2) + net(3) + struct.pack("<i", 0x2C0)
+    tm = fh4(1) + fh4(1) + fh4(2) + fh4(3) + struct.pack("<i", 0x2C0)
     image[0x280 : 0x280 + len(tm)] = tm
-    hm = net(4)
-    hm += bytes((0x01 | 0x02 | 0x04 | 0x10,)) + net(9) + struct.pack("<i", 0x340) + net(0x28) + struct.pack("<i", 0x6000) + net(0x77)
+    hm = fh4(4)
+    hm += bytes((0x01 | 0x02 | 0x04 | 0x10,)) + fh4(9) + struct.pack("<i", 0x340) + fh4(0x28) + struct.pack("<i", 0x6000) + fh4(0x77)
     hm += bytes((0x02 | 0x08 | 0x20,)) + struct.pack("<i", 0x360) + struct.pack("<i", 0x6010) + struct.pack("<ii", 0x1100, 0x1200)
-    hm += bytes((0x20,)) + struct.pack("<i", 0x6020) + net(0x10) + net(0x20)
-    hm += bytes((0x01 | 0x30,)) + net(0x40) + struct.pack("<i", 0x6030)  # contAddr 3 (reserved): nothing follows
+    hm += bytes((0x20,)) + struct.pack("<i", 0x6020) + fh4(0x10) + fh4(0x20)
+    hm += bytes((0x01 | 0x30,)) + fh4(0x40) + struct.pack("<i", 0x6030)  # contAddr 3 (reserved): nothing follows
     image[0x2C0 : 0x2C0 + len(hm)] = hm
-    ip = net(3) + net(0x10) + net(2) + net(0x20) + net(0) + net(0x200) + net(4)
+    ip = fh4(3) + fh4(0x10) + fh4(2) + fh4(0x20) + fh4(0) + fh4(0x200) + fh4(4)
     image[0x300 : 0x300 + len(ip)] = ip
     image[0x340 : 0x340 + 26] = td(b".?AVbar@@", 8)
     image[0x360 : 0x360 + 19] = td(b".H", 8)
-    seg = net(2) + struct.pack("<iiii", 0x9000, 0x3F0, start, 0x300)
+    seg = fh4(2) + struct.pack("<iiii", 0x9000, 0x3F0, start, 0x300)
     image[0x380 : 0x380 + len(seg)] = seg
     return image
 
@@ -405,19 +406,19 @@ def _fh4_poke(*writes: tuple[int, bytes], **kwargs: int) -> bytearray:
     "image,message",
     [
         (_fh4_poke((0x100, b"\x80")), "reserved bit"),
-        (_fh4_poke((0x201, net(0 << 2))), "links to itself"),
-        (_fh4_poke((0x208, net((5 << 2) | 2))), "middle of an entry"),
-        (_fh4_poke((0x283, net(4))), "invalid states 1/2/4"),
-        (_fh4_poke((0x281, net(3))), "invalid states 3/2/3"),
+        (_fh4_poke((0x201, fh4(0 << 2))), "links to itself"),
+        (_fh4_poke((0x208, fh4((5 << 2) | 2))), "middle of an entry"),
+        (_fh4_poke((0x283, fh4(4))), "invalid states 1/2/4"),
+        (_fh4_poke((0x281, fh4(3))), "invalid states 3/2/3"),
         (_fh4_poke((0x101, struct.pack("<i", 0x3FF)), (0x3FF, b"\x01")), "truncated"),
         (_fh4_poke((0x101, struct.pack("<i", 0x500))), "outside the data"),
         (_fh4_poke((0x101, struct.pack("<i", -8))), "outside the data"),
-        (_fh4_poke((0x200, net(0x40001))), "unwind map count"),
-        (_fh4_poke((0x280, net(0x10001))), "try block count"),
-        (_fh4_poke((0x2C0, net(0x1001))), "catch count"),
-        (_fh4_poke((0x300, net(0x100001))), "IP-to-state count"),
-        (_fh4_poke((0x300, net(1) + net(0xFFFFFFFF))), "past the 32-bit"),
-        (_fh4_poke((0x380, net(0x1001)), header=FI4_IS_SEPARATED), "segment count"),
+        (_fh4_poke((0x200, fh4(0x40001))), "unwind map count"),
+        (_fh4_poke((0x280, fh4(0x10001))), "try block count"),
+        (_fh4_poke((0x2C0, fh4(0x1001))), "catch count"),
+        (_fh4_poke((0x300, fh4(0x100001))), "IP-to-state count"),
+        (_fh4_poke((0x300, fh4(1) + fh4(0xFFFFFFFF))), "past the 32-bit"),
+        (_fh4_poke((0x380, fh4(0x1001)), header=FI4_IS_SEPARATED), "segment count"),
     ],
 )
 def test_fh4_rejects_malformed_tables(image, message):
@@ -541,8 +542,8 @@ def test_builders_with_empty_tables():
     fh3 = FuncInfo(3, EH_MAGIC_NUMBER1, 0, [], [], [], x64=False)
     built = build_funcinfo(fh3)
     assert len(built) == 0x1C and parse_funcinfo(built, 0) == dataclasses.replace(fh3, size=0x1C)
-    fh4 = FuncInfo(4, 0, 0, [], [TryBlockMap(0, 0, 0, [], 0)], [], header=0)
-    assert build_funcinfo4(fh4) == bytes(5)
+    empty4 = FuncInfo(4, 0, 0, [], [TryBlockMap(0, 0, 0, [], 0)], [], header=0)
+    assert build_funcinfo4(empty4) == bytes(5)
     header = FI4_UNWIND_MAP | FI4_TRY_BLOCK_MAP
     flagged = FuncInfo(4, 0, 0, [], [], [], header=header)  # the maps are announced but have RVA 0
     assert build_funcinfo4(flagged) == bytes((header,)) + bytes(12)

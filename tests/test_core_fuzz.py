@@ -2,7 +2,7 @@
 
 Each parser gets at least 2000 inputs from ``random.Random(42)``: random bytes plus
 mutations (bit flips, boundary values, truncation, insertion, duplication) of
-valid seeds, many of them real MSVC output.
+valid seeds: hand-encoded structures and the compiled tables of the suite's own test program.
 """
 
 from __future__ import annotations
@@ -13,7 +13,9 @@ from typing import Any, Callable
 
 import pytest
 
-from ef_vectors import CRT_UNWIND, FH3_CHUNKS, FH4_CHUNKS, IMAGE_BASE_X86, X86_CHUNKS, sparse_image
+from ef_hostile import itanium_bomb, msvc_bomb
+from ef_synthetic import UNWIND_VECTORS, chained_unwind_image
+from ef_vectors import FH3_CHUNKS, FH4_CHUNKS, IMAGE_BASE_X86, X86_CHUNKS, sparse_image
 from exception_flow.core import cxx_eh, eh_frame, models, recover, seh_x86, unwind_x64
 from exception_flow.core.errors import ParseError
 from exception_flow.core.reader import ByteReader
@@ -138,7 +140,7 @@ def test_fuzz_pdata():
     fuzz(lambda d: unwind_x64.parse_pdata(d, strict=True), [_pdata_seed()], rng_seed=43)
 
 
-UNWIND_SEEDS = [bytes.fromhex(blob) for _, blob, _ in CRT_UNWIND] + [
+UNWIND_SEEDS = [bytes.fromhex(blob) for _, blob, _ in UNWIND_VECTORS] + [
     bytes.fromhex(blob) for rva, blob in FH4_CHUNKS if rva in (0x22018, 0x22060)
 ]
 
@@ -162,10 +164,7 @@ def test_fuzz_unwind_round_trip():
 
 
 def _chain_seed() -> bytes:
-    image = bytearray(0x100)
-    image[0x10:0x28] = bytes.fromhex("219f04009f54080005340700" + "000000000000000040000000")  # chained -> 0x40
-    image[0x40:0x4C] = bytes.fromhex("01090400091205e003700260")
-    return bytes(image)
+    return chained_unwind_image()  # chained unwind info at 0x10 -> its parent at 0x40
 
 
 def test_fuzz_unwind_chains():
@@ -466,8 +465,10 @@ def test_fuzz_eh_frame_hdr_and_target2_lsda():
 def test_fuzz_demanglers():
     from exception_flow.core.demangle import itanium_type_name, msvc_type_name
 
-    msvc_seeds = [b".?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@", b".PEAVCException@@", b".?AV?$A@$0BA@@@"]
-    itanium_seeds = [b"NSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE", b"3FooIiS_E", b"PKc", b"3FooILin5EE"]
+    msvc_seeds = [b".?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@", b".PEAVCException@@", b".?AV?$A@$0BA@@@",
+                  msvc_bomb(10).encode(), msvc_bomb(2).encode()]  # fmt: skip
+    itanium_seeds = [b"NSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE", b"3FooIiS_E", b"PKc", b"3FooILin5EE",
+                     itanium_bomb(10).encode(), itanium_bomb(2).encode()]  # fmt: skip
     for parse, seeds in ((msvc_type_name, msvc_seeds), (itanium_type_name, itanium_seeds)):
         def run(data: bytes, parse: Any = parse) -> Any:
             result = parse(data.decode("latin-1"))

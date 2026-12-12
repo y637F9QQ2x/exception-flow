@@ -7,7 +7,8 @@ import struct
 
 import pytest
 
-from ef_vectors import CRT_UNWIND, FH4_CHUNKS, FH4_KAT_SEH, sparse_image
+from ef_synthetic import CHAIN_CHILD, CHAIN_PARENT, UNWIND_VECTORS
+from ef_vectors import FH4_CHUNKS, FH4_KAT_SEH, sparse_image
 from exception_flow.core.errors import ParseError
 from exception_flow.core.unwind_x64 import (
     UNW_FLAG_CHAININFO,
@@ -334,11 +335,11 @@ def test_chained_build_round_trip():
     assert build_pdata(parse_pdata(struct.pack("<6I", 1, 2, 3, 4, 5, 6))) == struct.pack("<6I", 1, 2, 3, 4, 5, 6)
 
 
-# --------------------------------------------------------- MSVC known answers
+# ------------------------------------------------------------ known answers
 
 
-@pytest.mark.parametrize("rva,blob,listing", CRT_UNWIND, ids=[hex(v[0]) for v in CRT_UNWIND])
-def test_msvc_crt_unwind_info_matches_dumpbin(rva, blob, listing):
+@pytest.mark.parametrize("rva,blob,listing", UNWIND_VECTORS, ids=[hex(v[0]) for v in UNWIND_VECTORS])
+def test_hand_encoded_unwind_info_known_answers(rva, blob, listing):
     image = sparse_image([(rva, blob)])
     info = parse_unwind_info(image, rva)
     assert info.describe() == listing
@@ -346,11 +347,11 @@ def test_msvc_crt_unwind_info_matches_dumpbin(rva, blob, listing):
     assert build_unwind_info(info) == bytes.fromhex(blob)
 
 
-def test_msvc_crt_chain_resolves_to_its_parent():
-    image = sparse_image([(rva, blob) for rva, blob, _ in CRT_UNWIND if rva in (0x22138, 0x22144)])
-    chain = resolve_chain(image, 0x22144)
-    assert [info.offset for info in chain] == [0x22144, 0x22138]
-    assert chain[0].chained == RuntimeFunction(0x1B60, 0x1B6B, 0x22138, 0x22150)
+def test_hand_encoded_chain_resolves_to_its_parent():
+    image = sparse_image([(rva, blob) for rva, blob, _ in UNWIND_VECTORS if rva in (CHAIN_PARENT, CHAIN_CHILD)])
+    chain = resolve_chain(image, CHAIN_CHILD)
+    assert [info.offset for info in chain] == [CHAIN_CHILD, CHAIN_PARENT]
+    assert chain[0].chained == RuntimeFunction(0x2400, 0x2433, CHAIN_PARENT, CHAIN_CHILD + 12)
 
 
 def test_msvc_kat_seh_unwind_and_scope_table():

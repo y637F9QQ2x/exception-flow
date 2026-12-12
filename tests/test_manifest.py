@@ -59,7 +59,7 @@ def test_metadata_version_and_api(manifest):
 
 def test_version(manifest):
     assert VERSION_RE.fullmatch(manifest["version"])
-    assert manifest["version"] == "1.1.0" == __version__
+    assert manifest["version"] == "1.1.1" == __version__
 
 
 def test_types(manifest):
@@ -131,11 +131,57 @@ def test_readme_mentions_only_real_commands():
     for name in (plugin.RECOVER, plugin.RECOVER_PREVIEW, "Show Last Report", "Export Regions...", "Remove Annotations...",
                  "Show Handlers for This Function", "Show Exception Metadata for This Function"):  # fmt: skip
         assert name in readme, name
-    for key, _ in plugin.SETTINGS:
+    for key, properties in plugin.SETTINGS:
         assert f"`{key}`" in readme, key
+        assert properties["title"] in readme, properties["title"]  # the title the Settings UI shows
     assert "## Quick start" in readme and "## Reading the report" in readme
     for target in re.findall(r"!\[[^\]]*\]\(([^)]+)\)", readme):
         assert target.startswith("https://"), target
+
+
+def test_readme_credits_prior_art():
+    readme = _read("README.md")
+    positions = [readme.index(heading) for heading in ("## Installation", "## Prior art", "## Development", "## License")]
+    assert positions == sorted(positions)
+    prior = " ".join(readme[readme.index("## Prior art") : readme.index("## Development")].split())  # unwrapped
+    for credit in ("IDA Pro", "Ghidra", "llvm-readobj", "angr", "dumpbin", "Itanium C++ ABI", "LLVM Project"):
+        assert credit in prior, credit
+    for license_name in ("proprietary", "Apache-2.0", "Apache-2.0 with LLVM exceptions", "BSD-2-Clause"):
+        assert license_name in prior, license_name
+    assert "No code from these projects is used" in prior and "not affiliated with or endorsed by" in prior
+    for claim in (" first ", " only tool", " best ", " better ", " faster "):  # credit, never comparison
+        assert claim not in f" {prior.lower()} ", claim
+
+
+def test_readme_license_section_and_fixture_provenance():
+    readme = _read("README.md")
+    section = readme[readme.index("## License") :]
+    assert readme.rstrip().endswith("MIT, see [LICENSE](LICENSE).")
+    assert "no third-party code or data" in section and "tests/PROVENANCE.md" in section
+    provenance = _read(os.path.join("tests", "PROVENANCE.md"))
+    for source in ("ef_vectors.py", "ef_synthetic.py", "ef_hostile.py", "ef_views.py", "fake_binaryninja/"):
+        assert f"`{source}`" in provenance, source
+
+
+def test_readme_has_no_attribution_or_byline():
+    lowered = _read("README.md").lower()
+    for phrase in ("clau" + "de", "anthro" + "pic", "generated " + "with", "chat" + "gpt"):
+        assert phrase not in lowered, phrase
+    for byline in ("by kazuma", "author:", "created by"):
+        assert byline not in lowered, byline
+
+
+def test_install_instructions_use_the_standard_sentence(manifest):
+    assert set(manifest["installinstructions"].values()) == {"Install via the Extension Manager (Plugins > Manage Extensions)."}
+
+
+def test_repository_tooling_files():
+    assert _read(".gitattributes") == "* text=auto eol=lf\n"
+    ci = _read(os.path.join(".github", "workflows", "ci.yml"))
+    for needle in ("ubuntu-latest", "windows-latest", "macos-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"'):
+        assert needle in ci, needle
+    assert "Vector35/plugin_actions@v1" in _read(os.path.join(".github", "workflows", "release.yml"))
+    assert "fail_under = 90" in _read("pyproject.toml")
 
 
 def test_gitignore_entries():

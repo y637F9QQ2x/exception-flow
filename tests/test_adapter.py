@@ -9,6 +9,7 @@ import binaryninja as bn
 import pytest
 
 import ef_views
+from ef_synthetic import PARENT_UNWIND
 from ef_vectors import (
     FH4_CXX_FRAME_HANDLER4,
     FH4_C_SPECIFIC_HANDLER,
@@ -458,9 +459,9 @@ def test_describe_at_pe_structures():
 
 
 def test_describe_at_other_structures():
-    code = bytes.fromhex("01090400091205e003700260")
+    code = bytes.fromhex(PARENT_UNWIND)
     raw = bn.FakeBinaryView(code + struct.pack("<iII", -1, 0x40, 0x50) + bytes(64))
-    assert adapter.describe_at(raw, 0, "unwind")[1][:2] == ["UNWIND_INFO at 0x0", "  version 1, flags NHANDLER, prolog 0x9, 4 code slot(s)"]
+    assert adapter.describe_at(raw, 0, "unwind")[1][:2] == ["UNWIND_INFO at 0x0", "  version 1, flags NHANDLER, prolog 0x8, 4 code slot(s)"]
     title, lines = adapter.describe_at(raw, len(code), "eh3")
     assert title == "EH3 scope table" and lines == ["1 try level(s)", "[0] enclosing -1: __except filter 0x40 handler 0x50"]
     elf = ef_views.elf_x64()

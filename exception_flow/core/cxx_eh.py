@@ -3,10 +3,12 @@
 * ``FuncInfo`` (``__CxxFrameHandler3`` and older), magic numbers
   ``0x19930520``-``0x19930522``.  On x86 the table pointers are virtual
   addresses; on x64 they are RVAs and ``HandlerType`` carries ``dispFrame``.
-* ``FuncInfo4`` (``__CxxFrameHandler4``, x64): the compressed format declared
-  in the MSVC ``ehdata4_export.h`` header, with variable-length integers,
-  optional fields selected by header bits, delta-encoded IP-to-state maps and
-  unwind entries that link to their target state by a backwards byte offset.
+* ``FuncInfo4`` (``__CxxFrameHandler4``, x64): the compressed format that
+  Microsoft introduced on its C++ Team Blog ("Making C++ Exception Handling
+  Smaller On x64"), with a header byte whose bits select the optional fields,
+  variable-length integers, delta-encoded IP-to-state maps and unwind entries
+  that link to their target state by a backwards byte offset.  The table
+  encodings are checked against the compiler's own output in the tests.
 
 ``base`` is the pointer value (VA on x86, RVA on x64) that corresponds to
 ``data[0]``; table pointers are converted to positions as ``pointer - base``.
@@ -70,17 +72,12 @@ _MAGICS = (EH_MAGIC_NUMBER1, EH_MAGIC_NUMBER2, EH_MAGIC_NUMBER3)
 _MAGIC_MASK = 0x1FFFFFFF
 
 FI_EHS_FLAG = 0x1
-FI_DYNSTKALIGN_FLAG = 0x2
 FI_EHNOEXCEPT_FLAG = 0x4
 
 HT_IsConst = 0x01
 HT_IsVolatile = 0x02
-HT_IsUnaligned = 0x04
 HT_IsReference = 0x08
-HT_IsResumable = 0x10
 HT_IsStdDotDot = 0x40
-HT_IsBadAllocCompat = 0x80
-HT_IsComplusEh = 0x80000000
 
 FI4_IS_CATCH = 0x01
 FI4_IS_SEPARATED = 0x02
@@ -112,7 +109,8 @@ MAX_TYPE_NAME = 0x1000
 MAX_TOTAL_RECORDS = 0x200000
 """Upper bound on all records decoded for one FuncInfo (tables may share storage)."""
 
-_FH4_LENGTHS = (1, 2, 1, 3, 1, 2, 1, 4, 1, 2, 1, 3, 1, 2, 1, 5)
+_FH4_MAX_MARKER_ONES = 4
+"""Four low one bits in the first byte announce a plain 32-bit value."""
 _U32_LIMIT = 1 << 32
 
 
@@ -371,31 +369,33 @@ def parse_funcinfo(
 
 
 def read_fh4_uint(reader: ByteReader) -> int:
-    """Decode one FH4 compressed unsigned integer (``ReadUnsigned`` in ``ehdata4_export.h``).
+    """Decode one FuncInfo4 variable-length unsigned integer.
 
-    The low bits of the first byte select the length: ``xxx0`` 1 byte,
-    ``xx01`` 2 bytes, ``x011`` 3 bytes, ``0111`` 4 bytes, ``1111`` 5 bytes.
+    The run of one bits at the bottom of the first byte gives the size: no
+    one bit means 1 byte, one bit 2 bytes, two bits 3 bytes and three bits 4
+    bytes; the little-endian number those bytes form, shifted right by the
+    size, is the value (7, 14, 21 or 28 bits).  Four one bits (``xxxx1111``)
+    mean that a plain 32-bit little-endian value follows (5 bytes in all).
     """
-    length = _FH4_LENGTHS[reader.peek_u8() & 0x0F]
-    raw = reader.read_bytes(length)
-    if length == 5:
-        return int.from_bytes(raw[1:], "little")
-    return int.from_bytes(raw, "little") >> length
+    first = reader.peek_u8()
+    ones = 0
+    while ones < _FH4_MAX_MARKER_ONES and first >> ones & 1:
+        ones += 1
+    if ones == _FH4_MAX_MARKER_ONES:
+        return int.from_bytes(reader.read_bytes(5)[1:], "little")
+    size = ones + 1
+    return int.from_bytes(reader.read_bytes(size), "little") >> size
 
 
 def encode_fh4_uint(value: int) -> bytes:
-    """Encode like ``getNETencoded`` in ``ehdata4_export.h`` (always the shortest form)."""
+    """The shortest encoding of ``value`` that :func:`read_fh4_uint` reads back."""
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < _U32_LIMIT:
         raise ValueError("FH4 integers must be in [0, 2**32)")
-    if value < 1 << 7:
-        return bytes(((value << 1) & 0xFF,))
-    if value < 1 << 14:
-        return ((value << 2) | 1).to_bytes(2, "little")
-    if value < 1 << 21:
-        return ((value << 3) | 3).to_bytes(3, "little")
-    if value < 1 << 28:
-        return ((value << 4) | 7).to_bytes(4, "little")
-    return b"\x0f" + value.to_bytes(4, "little")
+    for size in range(1, _FH4_MAX_MARKER_ONES + 1):
+        if value >> (7 * size) == 0:
+            marker = (1 << (size - 1)) - 1  # size - 1 one bits, then the zero bit below the value
+            return (value << size | marker).to_bytes(size, "little")
+    return bytes((0x0F,)) + value.to_bytes(4, "little")
 
 
 def _reader_at(data: BytesLike, rva: int, base: int, what: str) -> ByteReader:

@@ -1,7 +1,9 @@
 """Windows x64 exception data: ``.pdata`` entries, ``UNWIND_INFO`` and C scope tables.
 
-Layouts follow the Microsoft "x64 exception handling" documentation and the
-``UNWIND_INFO``/``UNWIND_CODE`` declarations in the MSVC ``ehdata.h`` header.
+Layouts follow the Microsoft "x64 exception handling" documentation.  Version
+2 ``EPILOG`` codes, which that page does not describe, are read as the LLVM
+Project describes them (the first one holds the epilog size and an "at end"
+flag, each later one the offset of an epilog from the function end).
 Offsets passed to and returned by these functions are positions in ``data``;
 when ``data`` is the image mapped by RVA (``data[rva]`` is the byte at that
 RVA) they are RVAs, and ``base`` is the RVA of ``data[0]`` otherwise.

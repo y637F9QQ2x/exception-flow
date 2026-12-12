@@ -262,10 +262,29 @@ _CSV_FIELDS = ("function", "function_name", "start", "end", "source", "scope", "
                "type", "filter", "landing_pad", "description")  # fmt: skip
 
 
+class _RowWriter:
+    """``csv.writer`` that always quotes a row holding a carriage return or line feed.
+
+    With ``lineterminator="\\n"``, Python 3.10's minimal quoting only quotes the
+    line terminator's own characters, so a bare ``\\r`` in a field (names come
+    from the binary) is written unquoted and the CSV no longer reads back.
+    Python 3.11+ quotes it; quoting such rows in full gives the same, valid CSV
+    on every version.
+    """
+
+    def __init__(self, stream: io.StringIO) -> None:
+        self._minimal = csv.writer(stream, lineterminator="\n")
+        self._quoted = csv.writer(stream, lineterminator="\n", quoting=csv.QUOTE_ALL)
+
+    def writerow(self, row: Sequence[object]) -> None:
+        breaks = any("\r" in text or "\n" in text for text in map(str, row))
+        (self._quoted if breaks else self._minimal).writerow(row)
+
+
 def render_csv(regions: Sequence[TryRegion], name_of: NameOf | None = None) -> str:
     """One row per handler (a region without handlers gets one row)."""
     out = io.StringIO()
-    writer = csv.writer(out, lineterminator="\n")
+    writer = _RowWriter(out)
     writer.writerow(_CSV_FIELDS)
     for region in regions:
         function = "" if region.function_addr is None else f"{region.function_addr:#x}"

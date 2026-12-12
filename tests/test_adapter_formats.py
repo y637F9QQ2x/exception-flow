@@ -5,15 +5,17 @@ and the annotation life cycle."""
 from __future__ import annotations
 
 import json
+import random
 import struct
 
 import binaryninja as bn
 import pytest
 
 import ef_views
+from ef_synthetic import GS_SHAPED_HANDLER
 from ef_vectors import FH4_C_SPECIFIC_HANDLER, FH4_CXX_FRAME_HANDLER4, FH4_KAT_CXX, FH4_KAT_SEH, IMAGE_BASE_X64, X86_KAT_CXX, X86_KAT_SEH
 from exception_flow import bn_adapter as adapter
-from exception_flow.core import pe
+from exception_flow.core import eh_frame, models, pe, recover, unwind_x64
 from exception_flow.core.errors import ParseError
 from exception_flow.core.models import Handler, TryRegion
 
@@ -562,8 +564,7 @@ def test_x64_handler_identified_by_its_callee():
 
 def test_gs_only_handler_identified_by_its_code():
     view = ef_views.pe_x64_fh4(symbols=False)
-    gs_code = bytes.fromhex("4883ec284d8b4138488bca498bd1e80d000000b8010000004883c428c3")
-    view.write(B + FH4_C_SPECIFIC_HANDLER, gs_code)
+    view.write(B + FH4_C_SPECIFIC_HANDLER, GS_SHAPED_HANDLER)  # hand-assembled for the tests (ef_synthetic)
     view.write(B + 0x22024, struct.pack("<I", 0x48))  # handler data: a cookie offset, not a scope table
     result = adapter.collect(view)
     assert result.stats["GS-only handlers"] == 1 and [r.source for r in result.regions] == ["msvc-fh4"]
@@ -599,7 +600,7 @@ def test_rerun_removes_stale_comments_tags_and_refs():
     assert applied["stale comments removed"] == 6 and set(view.comments) == {B + 0x1203, B + 0x184A8, B + 0x184C6}
     kat_seh = view.get_function_at(B + FH4_KAT_SEH)
     assert kat_seh.address_tags == [] and kat_seh.user_code_refs == []
-    legacy = ef_views.pe_x64_fh4()  # stored by version 1.0: no applied record, only the regions
+    legacy = ef_views.pe_x64_fh4()  # stored in the original layout: no applied record, only the regions
     adapter.apply_recovery(legacy, adapter.collect(legacy), adapter.Options(add_tags=False, link_handlers=False))
     legacy.remove_metadata(adapter.METADATA_APPLIED)
     assert adapter.apply_recovery(legacy, adapter.Recovery())["stale comments removed"] == 9 and legacy.comments == {}
@@ -969,3 +970,359 @@ def test_parse_here_arm64_xdata_follows_code_to_its_record():
     image[0x3C:0x40] = bytes(4)  # no PE header any more: neither a data directory nor a .pdata section
     with pytest.raises(ParseError, match=r"^the image has no exception directory"):
         adapter._arm64_xdata_target(unreadable, image, A64, A64 + 0x1210)
+
+
+# ------------------------------------------------------ limits on the collected work
+
+
+def _many_scope_tables(functions: int, records: int) -> bn.FakeBinaryView:
+    """An x64 PE whose ``functions`` functions each have a ``records``-record __C_specific_handler scope table."""
+    image = bytearray(0x20000)
+    handler = 0x1F00
+    entries = []
+    position = 0x4000
+    for index in range(functions):
+        begin = 0x1000 + index * 0x10
+        scope = unwind_x64.build_c_scope_table(
+            [unwind_x64.CScopeRecord(begin + 1, begin + 2 + record % 8, 0x1E00, begin + 0xC) for record in range(records)]
+        )
+        info = unwind_x64.build_unwind_info(
+            unwind_x64.UnwindInfo(1, unwind_x64.UNW_FLAG_EHANDLER, 0, 0, [], handler_rva=handler), scope
+        )
+        image[position : position + len(info)] = info
+        entries.append(unwind_x64.RuntimeFunction(begin, begin + 0x10, position))
+        position += (len(info) + 3) & ~3
+    pdata = unwind_x64.build_pdata(entries)
+    image[0x10000 : 0x10000 + len(pdata)] = pdata
+    segments = [bn.FakeSegment(B, 0x1000), bn.FakeSegment(B + 0x1000, 0x3000, executable=True), bn.FakeSegment(B + 0x4000, 0x1C000)]
+    sections = [bn.FakeSection(".text", B + 0x1000, 0x3000), bn.FakeSection(".xdata", B + 0x4000, 0xC000),
+                bn.FakeSection(".pdata", B + 0x10000, len(pdata))]  # fmt: skip
+    view = bn.FakeBinaryView(bytes(image), start=B, segments=segments, sections=sections, view_type="PE", arch=ef_views.X64,
+                             image_base=B)  # fmt: skip
+    view.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, B + handler, "__C_specific_handler"))
+    return view
+
+
+def test_collected_regions_are_capped(monkeypatch):
+    assert adapter.MAX_COLLECTED_REGIONS == models.MAX_STORED_REGIONS
+    view = _many_scope_tables(40, 16)
+    assert len(adapter.collect(view).regions) == 640
+    monkeypatch.setattr(adapter, "MAX_COLLECTED_REGIONS", 100)
+    result = adapter.collect(view)
+    assert len(result.regions) == 100 and result.stats["regions"] == 100
+    assert result.stats["regions dropped"] == 12  # the seventh table overflowed; collecting then stopped
+    assert "Only the first 100 regions were collected; the rest were dropped." in result.notes
+    capped = adapter.Recovery()
+    capped.add(result.regions[:60])
+    capped.add(result.regions[:60])
+    capped.add(result.regions[:5])
+    assert len(capped.regions) == 100 and capped.full and capped.stats["regions dropped"] == 25
+    assert capped.notes == ["Only the first 100 regions were collected; the rest were dropped."]
+
+
+def test_cancel_is_noticed_between_handler_tables():
+    view = _many_scope_tables(40, 16)
+    asked: list[int] = []
+
+    def cancelled() -> bool:  # the first polls come before the per-table loop
+        asked.append(1)
+        return len(asked) > 6
+
+    result = adapter.collect(view, progress=adapter.Progress(None, cancelled))
+    assert result.cancelled and len(asked) == 7  # stopped at the first poll that said so
+    assert len(result.regions) < 640 and view.metadata_store == {}
+
+
+def test_code_reference_plan_is_capped(monkeypatch):
+    view = ef_views.pe_x64_fh4()
+    result = adapter.collect(view)
+    assert len(adapter._code_ref_plan(view, result.regions)) == 6
+    monkeypatch.setattr(adapter, "MAX_CODE_REFS", 2)
+    record = adapter.Recovery()
+    ticks: list[str] = []
+    plan = adapter._code_ref_plan(view, result.regions, ticks.append, record)
+    assert len(plan) == 2 and ticks and "Only the first 2 code references were examined (limit)." in record.notes
+    applied = adapter.apply_recovery(view, result)
+    assert applied["code refs"] == 2 and result.stats["code references limit reached"] == 1
+
+
+def test_limits_that_cut_the_work_are_reported(monkeypatch):
+    result = adapter.collect(ef_views.pe_x64_fh4(), adapter.Options(max_entries=1))
+    assert "Only the first 1 runtime functions of 2 were examined (limit)." in result.notes
+    assert result.stats["runtime functions skipped"] == 1
+    elf = adapter.collect(ef_views.elf_x64(), adapter.Options(max_entries=1))
+    assert "Only the first 1 FDEs of 3 were examined (limit)." in elf.notes and elf.stats["FDEs skipped"] == 2
+    arm = adapter.collect(ef_views.elf_arm(), adapter.Options(max_entries=1))
+    assert "Only the first 1 .ARM.exidx entries of 3 were examined (limit)." in arm.notes
+    monkeypatch.setattr(adapter, "MAX_TAGS", 1)
+    view = ef_views.pe_x64_fh4()
+    result = adapter.collect(view)
+    applied = adapter.apply_recovery(view, result)
+    assert applied["tags"] == 1 and "Only the first 1 tags of 9 were examined (limit)." in result.notes
+    assert result.stats["tags skipped"] == 8
+    regions_from_lsda = recover.regions_from_lsda
+    monkeypatch.setattr(recover, "MAX_LSDA_HANDLERS", 1)
+    monkeypatch.setattr(recover, "regions_from_lsda", lambda lsda, **kwargs: regions_from_lsda(lsda, max_handlers=1, **kwargs))
+    cut = adapter.collect(ef_views.elf_x64())
+    assert cut.stats["LSDAs cut at the handler limit"] == 1
+    assert "Only the first 1 handlers of each LSDA were examined (limit)." in cut.notes
+
+
+def test_x86_site_limit_holds_across_segments(monkeypatch):
+    base = 0x400000
+    memory = bytearray(0x3000)
+    helper = 0x401F00
+    for segment in (0x401000, 0x402000):
+        for index in range(4):
+            site = segment + 0x10 * index
+            memory[site - base : site - base + 10] = (b"\x68" + struct.pack("<I", 0x41B000 + 0x10 * index)
+                                                      + b"\xe8" + struct.pack("<i", helper - (site + 10)))  # fmt: skip
+    segments = [bn.FakeSegment(base, 0x1000), bn.FakeSegment(0x401000, 0x1000, executable=True),
+                bn.FakeSegment(0x402000, 0x1000, executable=True)]  # fmt: skip
+    view = bn.FakeBinaryView(bytes(memory), start=base, segments=segments, view_type="PE", arch=ef_views.X86, image_base=base)
+    view.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, helper, "__SEH_prolog4"))
+    image = adapter._image_bytes(view, base, adapter.DEFAULT_MAX_IMAGE)
+    found = adapter._x86_sites(view, image, base, adapter.Recovery(), adapter.Progress())
+    assert found is not None and len(found[0]) == 8
+    monkeypatch.setattr(recover, "MAX_X86_SITES", 3)
+    result = adapter.Recovery()
+    sites, _ = adapter._x86_sites(view, image, base, result, adapter.Progress())
+    assert len(sites) == 3 and {site.site for site in sites} <= {0x401000, 0x401010, 0x401020, 0x401030}
+    assert "Only the first 3 x86 EH table registrations were examined (limit)." in result.notes
+    assert result.stats["x86 EH table registrations limit reached"] == 1
+
+
+def _old_stub_owners(sites: list[recover.X86Site], codes: list[tuple[int, bytes]]) -> dict[int, int]:
+    """The original formulation: every possible stub start (97 per C++ site) in one set."""
+    stubs = {site.site - back for site in sites if site.kind == "cxx3" for back in range(97)}
+    if not stubs:
+        return {}
+    stub_refs: dict[int, list[int]] = {}
+    for start, code in codes:
+        for value, users in recover.immediate_sites(code, start, stubs).items():
+            stub_refs.setdefault(value, []).extend(users)
+    owners = {}
+    for site in sites:
+        if site.kind == "cxx3":
+            owner = recover.stub_owner(stub_refs, site.site)
+            if owner is not None:
+                owners[site.site] = owner
+    return owners
+
+
+def test_stub_owners_match_the_original_formulation():
+    base = 0x401000
+    rng = random.Random(97)
+    filler = bytes(value for value in range(0x100) if value not in (0x68, 0xB8))  # no stray push/mov opcodes
+    sites = [recover.X86Site("cxx3", 0x401400, 0x41B100), recover.X86Site("cxx3", 0x401600, 0x41B200),
+             recover.X86Site("cxx3", 0x401700, 0x41B300), recover.X86Site("seh", 0x401800, 0x41B400)]  # fmt: skip
+    for round_ in range(20):
+        code = bytearray(rng.choice(filler) for _ in range(0x900))
+        pushes = {0x10: 0x401400, 0x20: 0x401600 - 96, 0x30: 0x401700 - 97, 0x40: 0x401800}  # back 0, 96 and 97
+        for offset, value in pushes.items():
+            code[offset : offset + 5] = b"\x68" + struct.pack("<I", value)
+        for _ in range(round_):  # and more references at random distances (0-119 bytes before a site)
+            offset = rng.randrange(0x50, 0x300)
+            code[offset : offset + 5] = rng.choice(b"\x68\xb8").to_bytes(1, "little") + struct.pack(
+                "<I", rng.choice((0x401400, 0x401600, 0x401700)) - rng.randrange(0, 120)
+            )
+        codes = [(base, bytes(code))]
+        owners = adapter._stub_owners(sites, codes)
+        assert owners == _old_stub_owners(sites, codes)
+        if round_ == 0:  # 0 and 96 bytes back match, 97 is too far, and seh sites have no stub
+            assert owners == {0x401400: 0x401010, 0x401600: 0x401020}
+    assert adapter._stub_owners(sites[3:], codes) == {}
+    assert adapter._stub_owners(sites, codes, lambda: True) == {}  # cancelled before the first segment
+
+
+def test_x86_collection_is_cancelled_inside_a_segment(monkeypatch):
+    monkeypatch.setattr(recover, "SCAN_WINDOW", 16)
+    asked: list[int] = []
+
+    def cancelled() -> bool:  # false after the first window, true from then on
+        asked.append(1)
+        return len(asked) > 1
+
+    result = adapter.collect(ef_views.pe_x86(), progress=adapter.Progress(None, cancelled))
+    assert result.cancelled and result.regions == [] and len(asked) <= 4
+    view = ef_views.pe_x86()
+    function = view.get_function_at(X86_KAT_SEH)
+    assert adapter.describe_function(view, function, progress=adapter.Progress(None, lambda: True))[1] == []
+    assert adapter.describe_function(view, function)[1][0] == "eh4 table 0x41b098 used at 0x4011ff"  # not cancelled
+
+
+# ------------------------------------------------------ one bad LSDA, oversized data
+
+
+SPEC_LSDA = 0x402400
+
+
+def _elf_with_a_long_specification() -> bn.FakeBinaryView:
+    """elf_x64 whose first FDE's LSDA allows 300 types and whose second FDE uses the valid LSDA."""
+    view = ef_views.elf_x64()
+    types = [ef_views.DATA + 0x10 * index for index in range(1, 301)]
+    lsda = eh_frame.LSDA(0, 0, 0xFF, 0x03, 0x01, [eh_frame.CallSite(0x10, 0x8, 0x30, 1)], [eh_frame.ActionRecord(0, -1, 0)],
+                         types, exception_specs=[(-1, list(range(1, 301)))])  # fmt: skip
+    view.write(SPEC_LSDA, eh_frame.build_lsda(lsda, eh_frame.EncodingContext(data_addr=SPEC_LSDA, func_base=ef_views.FUNC)))
+    parsed = eh_frame.parse_eh_frame_section(view.read(ef_views.EH_FRAME, 0x100), ef_views.EH_FRAME)
+    cxx, plain = parsed.cies
+    frame = eh_frame.build_eh_frame(
+        [cxx, eh_frame.FDE(cxx, ef_views.FUNC, 0x60, SPEC_LSDA), eh_frame.FDE(cxx, ef_views.BAD_FUNC, 0x10, ef_views.EXCEPT_TABLE),
+         plain, eh_frame.FDE(plain, ef_views.PLAIN_FUNC, 0x20, None)],
+        ef_views.EH_FRAME, terminator=True,
+    )  # fmt: skip
+    assert len(frame) == view.sections[".eh_frame"].length
+    view.write(ef_views.EH_FRAME, frame)
+    return view
+
+
+def test_one_bad_lsda_does_not_stop_the_others(monkeypatch):
+    ran: list[str] = []
+    for name in ("_collect_compact_unwind", "_collect_arm_ehabi"):
+        original = getattr(adapter, name)
+        monkeypatch.setattr(adapter, name, lambda *args, name=name, original=original: (ran.append(name), original(*args))[1])
+    result = adapter.collect(_elf_with_a_long_specification())
+    assert result.errors == [] and ran == ["_collect_compact_unwind", "_collect_arm_ehabi"]
+    spec = next(region for region in result.regions if region.function_addr == ef_views.FUNC)
+    allowed = spec.handlers[0].spec_types
+    assert spec.handlers[0].kind == "exception_spec" and len(allowed) == models.MAX_DETAIL_ITEMS
+    assert allowed[0] == f"{ef_views.DATA + 0x10:#x}" and allowed[-1] == "... 45 more"
+    assert sorted(r.state for r in result.regions if r.function_addr == ef_views.BAD_FUNC) == [1, 3]
+    regions_from_lsda = recover.regions_from_lsda
+
+    def broken_for_the_first(lsda, **kwargs):
+        if kwargs["function_addr"] == ef_views.FUNC:
+            raise ParseError("region data out of range")
+        return regions_from_lsda(lsda, **kwargs)
+
+    monkeypatch.setattr(recover, "regions_from_lsda", broken_for_the_first)
+    ran.clear()
+    result = adapter.collect(_elf_with_a_long_specification())
+    assert result.errors == [f"LSDA {SPEC_LSDA:#x} of {ef_views.FUNC:#x}: region data out of range"]
+    assert sorted(r.state for r in result.regions) == [1, 3] and ran == ["_collect_compact_unwind", "_collect_arm_ehabi"]
+
+
+def test_catch_locator_is_asked_once_per_landing_pad(monkeypatch):
+    calls: list[tuple[int, set[int]]] = []
+    monkeypatch.setattr(adapter._CatchLocator, "locate", lambda self, filters, pad: calls.append((pad, set(filters))) or {})
+    adapter.collect(ef_views.elf_x64())
+    pad = ef_views.FUNC
+    assert calls == [(pad + 0x30, {1, 2, 3}), (pad + 0x50, set()), (pad + 0x58, set())]
+
+
+def _recording(view: bn.FakeBinaryView) -> bn.FakeBinaryView:
+    class Recording(type(view)):
+        def read(self, addr, length):
+            self.requested.append(length)
+            return super().read(addr, length)
+
+    view.__class__ = Recording
+    view.requested = []
+    return view
+
+
+def test_oversized_dwarf_sections_are_not_read():
+    limit = 1 << 20
+    options = adapter.Options(max_image_bytes=limit)
+    hint = "above the 1 MiB limit (Settings > Exception Flow > Maximum Image Size)"
+    view = _recording(ef_views.elf_x64())
+    view._sections[".eh_frame"] = bn.FakeSection(".eh_frame", ef_views.EH_FRAME, 0x10000000)
+    result = adapter.collect(view, options)
+    assert result.errors == [f".eh_frame at 0x402000 is 256 MiB, {hint}"] and result.regions == []
+    assert all(length <= limit for length in view.requested)
+    with pytest.raises(adapter.ImageTooLarge, match=r"\.eh_frame at 0x402000 is 256 MiB"):
+        adapter.describe_function(view, view.get_function_at(ef_views.FUNC), options)
+    tables = _recording(ef_views.elf_x64())  # an LSDA in an oversized section is read through a bounded window
+    tables._sections[".gcc_except_table"] = bn.FakeSection(".gcc_except_table", ef_views.EXCEPT_TABLE, 0x10000000)
+    result = adapter.collect(tables, options)
+    assert len(result.regions) == 2 and all(length <= limit for length in tables.requested)
+    assert result.errors == ["LSDA 0x402180 of 0x401300: the call-site encoding cannot be omit (at 0x402180)"]
+    with pytest.raises(ParseError, match=r"cannot be omit \(at 0x402180\)"):  # offsets from the window, not the section
+        adapter.describe_at(tables, ef_views.BAD_LSDA, "lsda", options)
+    arm = _recording(ef_views.elf_arm())
+    arm._sections[".ARM.exidx"] = bn.FakeSection(".ARM.exidx", ef_views.ARM_EXIDX, 0x10000000)
+    assert adapter.collect(arm, options).errors == [f".ARM.exidx at 0x9000 is 256 MiB, {hint}"]
+    assert all(length <= limit for length in arm.requested)
+    macho = _recording(ef_views.macho_compact())
+    macho._sections["__unwind_info"] = bn.FakeSection("__unwind_info", ef_views.MACHO_BASE + 0x2000, 0x10000000)
+    assert adapter.collect(macho, options).errors == [f"__unwind_info at 0x100002000 is 256 MiB, {hint}"]
+    assert all(length <= limit for length in macho.requested)
+
+
+def test_dynamic_table_read_is_bounded():
+    from exception_flow.core import elf
+
+    bare = _recording(ef_views.elf_x64())
+    bare._sections = {}
+    bare.write(ef_views.DATA + 0xA00, struct.pack("<QQQQ", elf.DT_PLTGOT, 0x404C00, 0, 0))
+    header = elf.build_elf_header([elf.ProgramHeader(elf.PT_DYNAMIC, 0, ef_views.DATA + 0xA00, 0x10000000, 0x10000000, 6)])
+    bare.parent_view = bn.FakeBinaryView(header)
+    assert adapter._data_base(bare) == (0x404C00, "DT_PLTGOT") and max(bare.requested) <= adapter.DYNAMIC_READ
+
+
+# ------------------------------------------------------- stored state and names
+
+
+def test_load_recovery_tolerates_hostile_summaries_and_host_errors():
+    view = ef_views.pe_x64_fh4()
+    adapter.apply_recovery(view, adapter.collect(view))
+    view.store_metadata(adapter.METADATA_SUMMARY, "[" * 100000 + "]" * 100000)
+    loaded = adapter.load_recovery(view)
+    assert len(loaded.regions) == 4 and loaded.stats == {}
+    assert adapter.remove_annotations(view)["comments"] == 9
+    for failure in (TypeError("cannot convert the value"), RecursionError("too deep")):
+
+        class Failing(bn.FakeBinaryView):
+            def query_metadata(self, key, failure=failure):
+                if key == adapter.METADATA_REGIONS:
+                    raise failure
+                return super().query_metadata(key)
+
+        broken = ef_views.pe_x64_fh4()
+        adapter.apply_recovery(broken, adapter.collect(broken))
+        broken.__class__ = Failing
+        with pytest.raises(ParseError, match=rf"stored regions could not be read \({type(failure).__name__}\)"):
+            adapter.load_recovery(broken)
+        assert adapter.remove_annotations(broken)["comments"] == 9  # the applied record still lists them
+
+
+def test_stored_state_is_versioned():
+    view = ef_views.pe_x64_fh4()
+    adapter.apply_recovery(view, adapter.collect(view))
+    state = json.loads(view.query_metadata(adapter.METADATA_STATE))
+    assert state == {"format": "exception-flow-state", "version": 1, "stored": 4, "found": 4, "truncated": False}
+    assert json.loads(view.query_metadata(adapter.METADATA_APPLIED))["version"] == 1
+    legacy = ef_views.pe_x64_fh4()  # the regions and summary only, as stored before the state existed
+    legacy.store_metadata(adapter.METADATA_REGIONS, view.query_metadata(adapter.METADATA_REGIONS))
+    legacy.store_metadata(adapter.METADATA_SUMMARY, view.query_metadata(adapter.METADATA_SUMMARY))
+    assert len(adapter.load_recovery(legacy).regions) == 4
+    view.store_metadata(adapter.METADATA_STATE, "not json")
+    assert len(adapter.load_recovery(view).regions) == 4  # an unreadable state counts as the older layout
+    view.store_metadata(adapter.METADATA_STATE, json.dumps({"version": True}))
+    assert len(adapter.load_recovery(view).regions) == 4
+    view.store_metadata(adapter.METADATA_STATE, json.dumps({"version": 99}))
+    with pytest.raises(ParseError, match="stored by a newer version of Exception Flow; run Recover again"):
+        adapter.load_recovery(view)
+    removed = ef_views.pe_x64_fh4()
+    adapter.apply_recovery(removed, adapter.collect(removed))
+    removed.remove_metadata(adapter.METADATA_STATE)
+    adapter.remove_annotations(removed)  # re-stores the result, and with it the current state
+    assert json.loads(removed.query_metadata(adapter.METADATA_STATE))["version"] == 1
+    assert json.loads(removed.query_metadata(adapter.METADATA_APPLIED))["version"] == 1
+
+
+def test_names_with_line_breaks_stay_on_one_comment_line():
+    view = ef_views.pe_x64_fh4()
+    odd = "A\nB\rC\x85D E\x0bF"
+    region = TryRegion(B + 0x1203, B + 0x1210, [Handler(B + 0x184A8, "catch", odd)], "msvc-fh4", B + FH4_KAT_CXX, 1)
+    view.set_comment_at(B + 0x1203, "user note")
+    for _ in range(2):  # a second run must find and replace every line of the first
+        adapter.apply_recovery(view, adapter.Recovery([region]), adapter.Options(define_functions=False, link_handlers=False))
+        assert set(view.comments) == {B + 0x1203, B + 0x184A8}
+        for text in view.comments.values():
+            ours = [line for line in text.splitlines() if line != "user note"]
+            assert len(ours) == 1 and ours[0].startswith(adapter.COMMENT_PREFIX) and "A?B?C?D?E?F" in ours[0], text
+    tags = [tag for function in view.functions for tag in function.address_tags] + view.data_tags
+    assert tags and all(len(data.splitlines()) == 1 for _, _, data in tags)
+    adapter.remove_annotations(view)
+    assert view.comments == {B + 0x1203: "user note"}

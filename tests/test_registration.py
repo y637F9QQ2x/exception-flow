@@ -76,6 +76,25 @@ def test_missing_binaryninja_is_tolerated(package_name, monkeypatch):
     assert bn.PluginCommand.registered == []
 
 
+def test_import_errors_inside_the_plugin_are_not_hidden(package_name, monkeypatch):
+    # Inside Binary Ninja a broken plugin module must show up in the log, not silently drop the commands.
+    monkeypatch.setitem(sys.modules, f"{package_name}.exception_flow.bn_adapter", None)
+    with pytest.raises(ImportError, match="bn_adapter"):
+        _load_root(package_name)
+    assert bn.PluginCommand.registered == []
+
+
+def test_entry_point_imported_as_a_plain_module_is_silent():
+    # pytest (--import-mode=importlib) may import the repository's __init__.py as a top-level module
+    # without a parent package, so the relative import cannot work there.
+    spec = importlib.util.spec_from_file_location("__init__", os.path.join(ROOT, "__init__.py"))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    assert not module.__package__
+    spec.loader.exec_module(module)
+    assert bn.PluginCommand.registered == []
+
+
 def test_core_imports_without_binaryninja(package_name, monkeypatch):
     monkeypatch.setitem(sys.modules, "binaryninja", None)
     _load_root(package_name)

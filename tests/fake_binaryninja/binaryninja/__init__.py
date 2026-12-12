@@ -633,7 +633,7 @@ class FakeFunction:
     def add_user_code_ref(self, from_addr: int, to_addr: int, arch: Any = None) -> None:
         self.user_code_refs.append((from_addr, to_addr))
 
-    def remove_user_code_ref(self, from_addr: int, to_addr: int, arch: Any = None) -> None:
+    def remove_user_code_ref(self, from_addr: int, to_addr: int, from_arch: Any = None) -> None:
         if (from_addr, to_addr) in self.user_code_refs:
             self.user_code_refs.remove((from_addr, to_addr))
 
@@ -817,13 +817,13 @@ class FakeBinaryView:
 
     # -- symbols and references ------------------------------------------------
 
-    def define_user_symbol(self, symbol: Symbol) -> None:
-        self._symbols[symbol.address] = symbol
+    def define_user_symbol(self, sym: Symbol) -> None:
+        self._symbols[sym.address] = sym
 
     define_auto_symbol = define_user_symbol
 
-    def undefine_user_symbol(self, symbol: Symbol) -> None:
-        self._symbols.pop(symbol.address, None)
+    def undefine_user_symbol(self, sym: Symbol) -> None:
+        self._symbols.pop(sym.address, None)
 
     def get_symbol_at(self, addr: int, namespace: Any = None) -> Symbol | None:
         return self._symbols.get(addr)

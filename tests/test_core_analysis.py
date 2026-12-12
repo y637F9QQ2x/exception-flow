@@ -6,9 +6,11 @@ import struct
 
 import pytest
 
+from ef_hostile import itanium_bomb, msvc_bomb
+from ef_synthetic import GS_CALL, GS_LOAD, GS_SHAPED_HANDLER
 from ef_vectors import FH3_CHUNKS, FH4_CHUNKS, FH4_KAT_CXX, FH4_KAT_CXX_END, FH4_KAT_SEH, FH4_KAT_SEH_END, X86_CHUNKS, sparse_image
-from exception_flow.core import flow, infer
-from exception_flow.core.demangle import catch_declarator, itanium_type_name, msvc_type_name, pretty_rtti_name
+from exception_flow.core import flow, infer, models
+from exception_flow.core.demangle import MAX_DEMANGLED, catch_declarator, itanium_type_name, msvc_type_name, pretty_rtti_name
 from exception_flow.core.eh_frame import LSDA, CallSite, EncodingContext, build_lsda
 from exception_flow.core.seh_x86 import guess_scope_table_kind
 
@@ -116,6 +118,26 @@ def test_itanium_substitution_indices():
     assert itanium_type_name("N1a1bEIS_E") is None  # template arguments need a template name
     assert itanium_type_name("N1a1bIiEES0_") is None  # trailing data is rejected
     assert itanium_type_name("3FooI1aS0_E") == "Foo<a, a>"
+
+
+def test_demanglers_bound_their_output():
+    """Back-references and substitutions cannot expand a short name past MAX_DEMANGLED."""
+    assert MAX_DEMANGLED == models.MAX_TYPE_NAME
+    # The builders really amplify: one level decodes to 21 (MSVC) or 11 (Itanium) copies of the level below.
+    assert msvc_type_name(msvc_bomb(1)) == "class A0<" + ",".join(["bool"] * 21) + ">"
+    assert itanium_type_name(itanium_bomb(1)) == "A1<" + ", ".join(["X<int>"] * 11) + " >"
+    for levels in range(7, 11):  # 21**10 and 11**10 copies: far beyond memory if expanded
+        raw = msvc_bomb(levels)
+        assert len(raw) < 300 and msvc_type_name(raw) is None
+        assert pretty_rtti_name(raw) == raw  # undecodable names stay raw
+        mangled = itanium_bomb(levels)
+        assert len(mangled) < 400 and itanium_type_name(mangled) is None
+    # Legitimate names of about 4000 characters still decode.
+    long_name = "x" * 990
+    legit = itanium_type_name("3FooI" + f"{len(long_name)}{long_name}" + "S0_" * 3 + "E")
+    assert legit == "Foo<" + ", ".join([long_name] * 4) + ">" and 3900 < len(legit) <= MAX_DEMANGLED
+    record = msvc_type_name(".?AV?$A@V" + "x" * 1000 + "@@" + "000" + "@@")
+    assert record == "class A<" + ",".join(["class " + "x" * 1000] * 4) + ">" and 4000 < len(record) <= MAX_DEMANGLED
 
 
 # --------------------------------------------------------------- flow: state
@@ -312,16 +334,11 @@ def test_infer_votes_ties_and_gs():
     assert infer.infer_handler_kind(image, samples, owner=owner, is_code=_code, max_samples=8).samples == 8
 
 
-# The shape of __GSHandlerCheck as the MSVC CRT implements it (hand-assembled): sub rsp,28h;
-# mov r8,[r9+38h]; mov rcx,rdx; mov rdx,r9; call __GSHandlerCheckCommon; mov eax,1; add rsp,28h; ret
-GS_HANDLER_CHECK = bytes.fromhex("4883ec284d8b4138488bca498bd1e80d000000b8010000004883c428c3")
-
-
 def test_looks_like_gs_handler_check():
-    assert infer.looks_like_gs_handler_check(GS_HANDLER_CHECK)
-    assert not infer.looks_like_gs_handler_check(GS_HANDLER_CHECK[:-1])  # no ret
-    assert not infer.looks_like_gs_handler_check(GS_HANDLER_CHECK.replace(bytes.fromhex("e80d000000"), bytes(5)))
-    assert not infer.looks_like_gs_handler_check(GS_HANDLER_CHECK.replace(bytes.fromhex("4d8b4138"), bytes(4)))
+    assert infer.looks_like_gs_handler_check(GS_SHAPED_HANDLER)  # hand-assembled for the tests (ef_synthetic)
+    assert not infer.looks_like_gs_handler_check(GS_SHAPED_HANDLER[:-1])  # no ret
+    assert not infer.looks_like_gs_handler_check(GS_SHAPED_HANDLER.replace(GS_CALL, bytes(5)))
+    assert not infer.looks_like_gs_handler_check(GS_SHAPED_HANDLER.replace(GS_LOAD, bytes(4)))
     assert not infer.looks_like_gs_handler_check(b"")
 
 

@@ -84,26 +84,45 @@ def test_entry_point_matches_the_required_shape():
     assert isinstance(call, ast.Expr) and isinstance(call.value, ast.Call) and call.value.func.id == "_r"
     (except_handler,) = handler.handlers
     assert isinstance(except_handler.type, ast.Name) and except_handler.type.id == "ImportError"
+    # Only a missing Binary Ninja (or a load without a parent package) is tolerated: everything else re-raises.
+    assert except_handler.name == "_exc"
+    (guard,) = except_handler.body
+    assert isinstance(guard, ast.If) and len(guard.body) == 1
+    assert isinstance(guard.body[0], ast.Raise) and guard.body[0].exc is None and not guard.orelse
 
 
 DANGEROUS_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
 DANGEROUS_MODULES = {"subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "telnetlib", "requests",
                      "pickle", "marshal", "shelve", "ctypes", "multiprocessing", "webbrowser", "asyncio"}  # fmt: skip
-DANGEROUS_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execl", "startfile", "fork"}
+DANGEROUS_OS = {"system", "popen", "startfile", "fork", "forkpty", "remove", "unlink", "removedirs", "rmdir"}
+DANGEROUS_OS_PREFIXES = ("spawn", "exec")
+
+
+def _dangerous_os_name(name: str) -> bool:
+    return name in DANGEROUS_OS or name.startswith(DANGEROUS_OS_PREFIXES)
+
+
+def test_dangerous_os_names_cover_every_variant():
+    for name in ("system", "remove", "unlink", "rmdir", "removedirs", "execve", "execvpe", "spawnlp", "spawnve", "forkpty"):
+        assert _dangerous_os_name(name), name
+    assert not _dangerous_os_name("path") and not _dangerous_os_name("environ")
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
 def test_no_dynamic_code_processes_or_network(path):
     tree = _tree(path)
-    for level, module, _ in _imports(tree):
+    for level, module, names in _imports(tree):
         assert level or module.split(".")[0] not in DANGEROUS_MODULES, f"{_rel(path)} imports {module}"
+        if not level and module == "os":
+            forbidden = [name for name in names if _dangerous_os_name(name)]
+            assert not forbidden, f"{_rel(path)} imports {forbidden} from os"
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name):
                 assert func.id not in DANGEROUS_CALLS, f"{_rel(path)}:{node.lineno} calls {func.id}"
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os":
-                assert func.attr not in DANGEROUS_OS, f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
+                assert not _dangerous_os_name(func.attr), f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=_rel)
@@ -186,6 +205,43 @@ def test_the_fake_api_is_the_one_under_test():
 
     assert getattr(binaryninja, "FAKE", False)
     assert os.path.abspath(binaryninja.__file__).startswith(os.path.join(ROOT, "tests", "fake_binaryninja"))
+
+
+FILE_IO_CALLS = {"open"}
+FILE_IO_MODULES = {"pathlib", "shutil", "tempfile", "glob", "fileinput"}  # io is allowed for in-memory StringIO only
+
+
+@pytest.mark.parametrize("path", CORE_FILES, ids=_rel)
+def test_core_does_no_file_io(path):
+    tree = _tree(path)
+    for level, module, _ in _imports(tree):
+        assert level or module.split(".")[0] not in FILE_IO_MODULES, f"{_rel(path)} imports {module}"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            assert node.func.id not in FILE_IO_CALLS, f"{_rel(path)}:{node.lineno} calls {node.func.id}"
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "os":
+            assert node.attr not in {"open", "fdopen", "listdir", "scandir", "walk", "remove", "unlink"}, _rel(path)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "io":
+            assert node.attr not in {"open", "open_code", "FileIO"}, f"{_rel(path)}:{node.lineno} uses io.{node.attr}"
+
+
+# Names of vendor runtime sources and routines that must not be referenced as the origin of any code
+# (the implementation follows public documentation only; see README "Prior art").  Split so that this
+# file does not match itself.
+VENDOR_SOURCE_MARKERS = tuple(
+    "".join(parts)
+    for parts in (("ehdata", "4_export"), ("ehdata", ".h"), ("chandler", "4.c"), ("getNET", "encoded"),
+                  ("ReadUn", "signed"), ("ValidateLocal", "Cookies"), ("read_encoded_value", "_with_base"),
+                  ("transcri", "ption"))
+)  # fmt: skip
+
+
+@pytest.mark.parametrize("path", PACKAGE_FILES + TEST_FILES, ids=_rel)
+def test_no_code_is_attributed_to_vendor_runtime_sources(path):
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    for marker in VENDOR_SOURCE_MARKERS:
+        assert marker not in text, f"{_rel(path)} mentions {marker!r}"
 
 
 def test_parsers_raise_only_parse_error_by_contract():

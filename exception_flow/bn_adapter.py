@@ -35,8 +35,10 @@ from .core.reader import ByteReader
 __all__ = [
     "COMMENT_PREFIX",
     "ImageTooLarge",
+    "MAX_COLLECTED_REGIONS",
     "METADATA_APPLIED",
     "METADATA_REGIONS",
+    "METADATA_STATE",
     "METADATA_SUMMARY",
     "Options",
     "Progress",
@@ -62,6 +64,10 @@ __all__ = [
 METADATA_REGIONS = "exception_flow.regions"
 METADATA_SUMMARY = "exception_flow.summary"
 METADATA_APPLIED = "exception_flow.applied"
+METADATA_STATE = "exception_flow.state"
+STATE_FORMAT = "exception-flow-state"
+STATE_VERSION = 1
+"""Layout of the stored result; a view stored by a newer layout is refused, one without a state is version 0."""
 COMMENT_PREFIX = "[exception-flow] "
 TAG_TRY = "EH Try"
 TAG_HANDLER = "EH Handler"
@@ -74,9 +80,13 @@ MAX_TAGS = 100_000
 MAX_CODE_REFS = 50_000
 MAX_LINES_PER_COMMENT = 16
 MAX_STORED_REGIONS = 200_000
+MAX_COLLECTED_REGIONS = 500_000
+"""Most regions one run collects (``models.MAX_STORED_REGIONS``); the rest are dropped with a note."""
 MAX_UNRECOGNISED_LISTED = 16
 DEFAULT_MAX_IMAGE = 256 * 1024 * 1024
 LSDA_WINDOW = 0x10000
+DYNAMIC_READ = 0x10000
+"""Bytes of ``PT_DYNAMIC`` read to find ``DT_PLTGOT`` (the entries before ``DT_NULL`` are all that is needed)."""
 SCOPE_WINDOW = 16 + 12 * seh_x86.MAX_SCOPE_ENTRIES
 APPLY_PROGRESS_EVERY = 2000
 _PARSE_KINDS = ("unwind", "arm64_xdata", "c_scope", "eh3", "eh4", "funcinfo", "funcinfo4", "fde", "lsda", "exidx")
@@ -122,6 +132,8 @@ class Recovery:
     unrecognised: list[int] = field(default_factory=list)
     explained: bool = False
     """A note already says why the result is empty or thin."""
+    full: bool = False
+    """:data:`MAX_COLLECTED_REGIONS` regions were collected; later ones are dropped."""
 
     def bump(self, key: str, count: int = 1) -> None:
         self.stats[key] = self.stats.get(key, 0) + count
@@ -135,6 +147,27 @@ class Recovery:
         self.explained = self.explained or explains
         if text not in self.notes and len(self.notes) < MAX_NOTES:
             self.notes.append(text)
+
+    def add(self, regions: list[TryRegion]) -> None:
+        """Collect ``regions``, up to :data:`MAX_COLLECTED_REGIONS` in all (the rest are counted and dropped)."""
+        room = max(0, MAX_COLLECTED_REGIONS - len(self.regions))
+        if len(regions) <= room:
+            self.regions += regions
+            return
+        self.regions += regions[:room]
+        self.bump("regions dropped", len(regions) - room)
+        if not self.full:
+            self.full = True
+            self.note(f"Only the first {MAX_COLLECTED_REGIONS} regions were collected; the rest were dropped.")
+
+    def capped(self, what: str, cap: int, total: int | None = None) -> None:
+        """Say that a limit of ``cap`` cut the work on ``what`` (``total`` of them, when known)."""
+        if total is None:
+            self.note(f"Only the first {cap} {what} were examined (limit).")
+            self.bump(f"{what} limit reached")
+        else:
+            self.note(f"Only the first {cap} {what} of {total} were examined (limit).")
+            self.bump(f"{what} skipped", total - cap)
 
     @property
     def problem_count(self) -> int:
@@ -255,6 +288,21 @@ def _read(bv: Any, addr: int, length: int) -> bytes:
     except Exception:
         return b""
     return bytes(data or b"")
+
+
+def _read_capped(bv: Any, addr: int, length: int, limit: int, what: str, result: Recovery | None = None) -> bytes | None:
+    """``length`` bytes at ``addr``, or ``None`` (an error in ``result``) when that is more than ``limit``.
+
+    The sizes come from the file, so a section or segment can claim gigabytes;
+    without ``result`` (the decoding commands) the limit raises :class:`ImageTooLarge`.
+    """
+    if length > limit:
+        message = f"{what} at {addr:#x} is {_mib(length)}, above the {_mib(limit)} limit ({_SETTING_HINT})"
+        if result is None:
+            raise ImageTooLarge(message)
+        result.error(message)
+        return None
+    return _read(bv, addr, length)
 
 
 def _elf_header(bv: Any) -> elf.ElfHeader | None:
@@ -604,7 +652,13 @@ def _pdata_x64(
 ) -> tuple[_Pdata, list[_Use]] | None:
     entries = unwind_x64.parse_pdata(table, start)
     result.bump("runtime functions", len(entries))
-    ranges = [(entry.begin, entry.end, _primary_begin(image, entry)) for entry in entries]
+    ranges = []
+    for index, entry in enumerate(entries):  # follows every chain: poll, but leave the progress text alone
+        if index % 2048 == 0 and progress.cancelled:
+            return None
+        ranges.append((entry.begin, entry.end, _primary_begin(image, entry)))
+    if len(entries) > options.max_entries:
+        result.capped("runtime functions", options.max_entries, len(entries))
     uses = []
     for index, entry in enumerate(entries[: options.max_entries]):
         if index % 2048 == 0:
@@ -642,6 +696,8 @@ def _pdata_arm64(
         length = entry.packed_length if entry.xdata_rva is None else _xdata_length(image, entry.xdata_rva)
         if length:
             ranges.append((entry.begin, entry.begin + length, entry.begin))
+    if len(entries) > options.max_entries:
+        result.capped("runtime functions", options.max_entries, len(entries))
     uses = []
     for index, entry in enumerate(entries[: options.max_entries]):
         if index % 2048 == 0:
@@ -731,14 +787,21 @@ class _PdataKinds:
 
 
 def _handler_kinds(
-    bv: Any, image: bytearray, base: int, pdata: _Pdata, uses: list[_Use], arch: str, result: Recovery
-) -> dict[int, str]:
-    """Kind of every handler routine: by name, then by what it calls, then by the tables its users hold."""
+    bv: Any, image: bytearray, base: int, pdata: _Pdata, uses: list[_Use], arch: str, result: Recovery,
+    progress: Progress | None = None,
+) -> dict[int, str]:  # fmt: skip
+    """Kind of every handler routine: by name, then by what it calls, then by the tables its users hold.
+
+    A cancel sets ``result.cancelled`` and returns the kinds found so far.
+    """
     names = _HandlerNames(bv, arch)
     groups = _use_groups(uses)
     kinds: dict[int, str] = {}
     result.bump("handler routines", len(groups))
     for handler_rva in sorted(groups):
+        if progress is not None and progress.cancelled:  # each one may decode up to 32 tables
+            result.cancelled = True
+            return kinds
         addr = base + handler_rva
         kind, how = _classify_handler(bv, image, base, pdata, handler_rva, groups[handler_rva], arch, names)
         if kind == "unknown":
@@ -775,7 +838,9 @@ def _collect_pe_pdata(bv: Any, options: Options, result: Recovery, progress: Pro
         return
     pdata, uses = found
     result.bump("functions with handlers", len(uses))
-    kinds = _handler_kinds(bv, image, base, pdata, uses, arch, result)
+    kinds = _handler_kinds(bv, image, base, pdata, uses, arch, result, progress)
+    if result.cancelled:
+        return
     seh_source = "arm64-seh" if arch == "aarch64" else "x64-seh"
     namer = _type_namer(bv)
     msvc_namer = _msvc_type_namer(bv)
@@ -786,6 +851,11 @@ def _collect_pe_pdata(bv: Any, options: Options, result: Recovery, progress: Pro
         return None if value is None else base + value
 
     for use in uses:
+        if progress.cancelled:  # one table can take long to decode: poll on every one
+            result.cancelled = True
+            return
+        if result.full:
+            break
         kind = kinds[use.handler_rva]
         try:
             if kind == "seh":
@@ -794,7 +864,7 @@ def _collect_pe_pdata(bv: Any, options: Options, result: Recovery, progress: Pro
                     continue
                 seen.add(key)
                 records = unwind_x64.parse_c_scope_table(image, use.handler_data)
-                result.regions += recover.regions_from_c_scope_table(records, base, base + use.primary, seh_source)
+                result.add(recover.regions_from_c_scope_table(records, base, base + use.primary, seh_source))
             elif kind in ("cxx3", "cxx4"):
                 info_rva = ByteReader(image, use.handler_data).u32()
                 key = (kind, info_rva, use.begin if kind == "cxx4" else 0)
@@ -810,7 +880,7 @@ def _collect_pe_pdata(bv: Any, options: Options, result: Recovery, progress: Pro
                     regions += recover.regions_from_unwind_map(info, image_base=base, chunk_end=pdata.chunk_end)
                 for region in regions:
                     region.function_addr = owner(region.start_addr - base)
-                result.regions += regions
+                result.add(regions)
             elif kind == "gnu-seh":
                 key = (kind, use.handler_data, 0)
                 if key in seen:
@@ -820,10 +890,10 @@ def _collect_pe_pdata(bv: Any, options: Options, result: Recovery, progress: Pro
                 lsda = eh_frame.parse_lsda(image, use.handler_data, ctx)
                 result.bump("LSDAs")
                 personality = _name_at(bv, base + use.handler_rva)
-                result.regions += recover.regions_from_lsda(
+                result.add(recover.regions_from_lsda(
                     lsda, function_addr=base + use.primary, include_cleanups=options.include_cleanups, type_name=namer,
-                    source="gnu-seh-lsda", personality=personality,
-                )  # fmt: skip
+                    source="gnu-seh-lsda", personality=personality, truncated=lambda: _note_lsda_cut(result),
+                ))  # fmt: skip
             elif kind == "gs":
                 result.bump("GS-only handlers")
         except ParseError as exc:
@@ -891,15 +961,20 @@ def _code_ranges(bv: Any) -> list[tuple[int, int]]:
 
 
 _PUSH_CALL = re.compile(rb"(?=\x68.{4}\xe8(.{4}))", re.DOTALL)
+_PUSH_CALL_REACH = 9  # the longest match (10 bytes) minus one: see recover.windowed_matches
 
 
-def _prolog_helpers(bv: Any, codes: list[tuple[int, bytes]], targets: dict[int, str]) -> set[int]:
+def _prolog_helpers(
+    bv: Any, codes: list[tuple[int, bytes]], targets: dict[int, str], cancelled: Callable[[], bool] | None = None
+) -> set[int]:
     """Unnamed ``__SEH_prolog4``-style helpers (and the handlers they push), found by their code."""
     callees: dict[int, int] = {}
     for start, code in codes:
-        for match in _PUSH_CALL.finditer(code):
+        for match in recover.windowed_matches(_PUSH_CALL, code, _PUSH_CALL_REACH, cancelled=cancelled):
             target = (start + match.start() + 10 + int.from_bytes(match.group(1), "little", signed=True)) & 0xFFFFFFFF
             callees[target] = callees.get(target, 0) + 1
+        if cancelled is not None and cancelled():
+            return set()
     found: set[int] = set()
     for callee in sorted(callees, key=lambda value: -callees[value])[:4096]:
         if callee in targets:
@@ -1030,14 +1105,26 @@ def _x86_sites(bv: Any, image: bytearray, base: int, result: Recovery, progress:
         code = bytes(image[start - base : end - base]) if start >= base else _read(bv, start, end - start)
         codes.append((start, code))
     candidates = _safeseh_candidates(bv, image, base, result) - set(targets)
-    candidates |= _prolog_helpers(bv, codes, targets)
+    cancelled = lambda: progress.cancelled  # noqa: E731
+    candidates |= _prolog_helpers(bv, codes, targets, cancelled)
+    if progress.cancelled:
+        return None
     funcinfo_at = _funcinfo_at(image, base)
     sites: list[recover.X86Site] = []
+    cap = recover.MAX_X86_SITES
     for index, (start, code) in enumerate(codes):
         progress.update(f"Exception Flow: scanning code segment {index + 1}/{len(codes)}")
         if progress.cancelled:
             return None
-        sites += recover.scan_x86_sites(code, start, targets, candidates=candidates, funcinfo_at=funcinfo_at)
+        room = cap - len(sites)
+        found = recover.scan_x86_sites(code, start, targets, max_sites=room, candidates=candidates, funcinfo_at=funcinfo_at,
+                                       cancelled=cancelled)  # fmt: skip
+        if progress.cancelled:
+            return None
+        sites += found
+        if len(found) >= room:  # the limit holds for all segments together
+            result.capped("x86 EH table registrations", cap)
+            break
     if not targets and not candidates and not sites:
         result.note(
             "No _except_handler3/4, __SEH_prolog4 or __CxxFrameHandler3 routine was found by name, no SafeSEH table "
@@ -1048,19 +1135,29 @@ def _x86_sites(bv: Any, image: bytearray, base: int, result: Recovery, progress:
     return sites, codes
 
 
-def _stub_owners(sites: list[recover.X86Site], codes: list[tuple[int, bytes]]) -> dict[int, int]:
+def _stub_owners(
+    sites: list[recover.X86Site], codes: list[tuple[int, bytes]], cancelled: Callable[[], bool] | None = None
+) -> dict[int, int]:
     """For each C++ site (the ``mov eax, FuncInfo`` of an ``__ehhandler$`` stub), where the stub is registered.
 
     An x86 C++ function only pushes the address of its stub; the stub loads
     the FuncInfo.  The value is the address of the instruction that pushes the
-    stub, which lies in the function the FuncInfo belongs to.
+    stub, which lies in the function the FuncInfo belongs to.  A stub starts at
+    most 96 bytes before its ``mov``; a cancel returns what was found so far.
     """
-    stubs = {site.site - back for site in sites if site.kind == "cxx3" for back in range(97)}
-    if not stubs:
+    cxx = sorted({site.site for site in sites if site.kind == "cxx3"})
+    if not cxx:
         return {}
+
+    def near_stub(value: int) -> bool:  # some C++ site lies 0-96 bytes after value
+        index = bisect.bisect_left(cxx, value)
+        return index < len(cxx) and cxx[index] - value <= 96
+
     stub_refs: dict[int, list[int]] = {}
     for start, code in codes:
-        for value, users in recover.immediate_sites(code, start, stubs).items():
+        if cancelled is not None and cancelled():
+            break
+        for value, users in recover.immediate_sites(code, start, accept=near_stub, cancelled=cancelled).items():
             stub_refs.setdefault(value, []).extend(users)
     owners: dict[int, int] = {}
     for site in sites:
@@ -1080,7 +1177,12 @@ def _collect_pe_x86(bv: Any, options: Options, result: Recovery, progress: Progr
         result.cancelled = True
         return
     sites, codes = found
-    owners = _stub_owners(sites, codes)
+    owners = _stub_owners(sites, codes, lambda: progress.cancelled)
+    if progress.cancelled:
+        result.cancelled = True
+        return
+    if len(sites) > options.max_entries:
+        result.capped("x86 EH table registrations", options.max_entries, len(sites))
     seen: set[tuple[str, int]] = set()
     is_code = lambda address: _is_code(bv, address)  # noqa: E731
     namer = _msvc_type_namer(bv)
@@ -1101,6 +1203,8 @@ def _collect_pe_x86(bv: Any, options: Options, result: Recovery, progress: Progr
             if progress.cancelled:
                 result.cancelled = True
                 return
+        if result.full:
+            break
         if (site.kind, site.table) in seen:
             continue
         seen.add((site.kind, site.table))
@@ -1114,14 +1218,14 @@ def _collect_pe_x86(bv: Any, options: Options, result: Recovery, progress: Progr
                     continue
                 bounds = _function_range(function)
                 runs = runs_of(function, -1)
-                result.regions += recover.regions_from_funcinfo(
+                result.add(recover.regions_from_funcinfo(
                     info, image_base=0, function_addr=int(function.start), function_range=bounds, state_runs=runs,
                     type_namer=namer,
-                )  # fmt: skip
+                ))  # fmt: skip
                 if options.include_cleanups:
-                    result.regions += recover.regions_from_unwind_map(
+                    result.add(recover.regions_from_unwind_map(
                         info, image_base=0, function_addr=int(function.start), function_range=bounds, state_runs=runs
-                    )
+                    ))  # fmt: skip
                 continue
             kind = site.kind
             if kind == "seh":
@@ -1142,14 +1246,14 @@ def _collect_pe_x86(bv: Any, options: Options, result: Recovery, progress: Progr
             function = _containing_function(bv, site.site)
             if function is None:
                 result.bump("unattributed scope tables")
-                result.regions += recover.regions_from_scope_entries(entries, site.site, site.site, source, unattributed=True)
+                result.add(recover.regions_from_scope_entries(entries, site.site, site.site, source, unattributed=True))
                 continue
             bounds = _function_range(function)
             runs = runs_of(function, -2 if kind == "eh4" else -1)
             entries = _trim_to_levels(entries, runs, image, site.table - base, kind, is_code)
-            result.regions += recover.regions_from_scope_entries(
+            result.add(recover.regions_from_scope_entries(
                 entries, bounds[0], bounds[1], source, runs=runs, function_addr=int(function.start)
-            )
+            ))  # fmt: skip
         except ParseError as exc:
             result.error(f"{site.kind} table {site.table:#x} (used at {site.site:#x}): {_where(exc, base)}")
     if unmatched:
@@ -1186,7 +1290,8 @@ def _data_base(bv: Any) -> tuple[int | None, str]:
     dynamic = header.find(elf.PT_DYNAMIC) if header is not None else None
     if dynamic is not None and header is not None:
         try:
-            entries = elf.parse_dynamic(_read(bv, dynamic.vaddr, dynamic.memsz), is64=header.is64, big_endian=header.big_endian)
+            raw = _read(bv, dynamic.vaddr, min(dynamic.memsz, DYNAMIC_READ))  # memsz comes from the file
+            entries = elf.parse_dynamic(raw, is64=header.is64, big_endian=header.big_endian)
         except ParseError:
             entries = []
         value = next((value for tag, value in entries if tag == elf.DT_PLTGOT), None)
@@ -1221,23 +1326,42 @@ def _note_bases(bv: Any, result: Recovery) -> None:
 
 
 class _SectionCache:
-    def __init__(self, bv: Any) -> None:
+    """Reads (once) the section that holds an LSDA or ``.ARM.extab`` entry.
+
+    A section larger than ``limit`` (its size comes from the file) is not read
+    whole: a bounded window at the address is read instead, every time.
+    """
+
+    def __init__(self, bv: Any, limit: int = DEFAULT_MAX_IMAGE) -> None:
         self.bv = bv
+        self.limit = limit
         self.cache: dict[int, tuple[int, bytes]] = {}
 
-    def window(self, addr: int) -> tuple[int, bytes]:
-        """``(start, data)`` of the section holding ``addr`` (or a bounded window)."""
+    def _section(self, addr: int) -> Any | None:
         try:
             sections = list(self.bv.get_sections_at(addr))
         except Exception:
             sections = []
-        if sections:
-            section = min(sections, key=lambda s: int(s.start))
-            start = int(section.start)
-            if start not in self.cache:
-                self.cache[start] = (start, _read(self.bv, start, int(section.length)))
-            return self.cache[start]
-        return addr, _read(self.bv, addr, LSDA_WINDOW)
+        return min(sections, key=lambda s: int(s.start)) if sections else None
+
+    def start_of(self, addr: int) -> int:
+        """Where the data :meth:`window` returns for ``addr`` starts (nothing is read)."""
+        section = self._section(addr)
+        if section is None or int(section.length) > self.limit:
+            return addr
+        return int(section.start)
+
+    def window(self, addr: int) -> tuple[int, bytes]:
+        """``(start, data)`` of the section holding ``addr`` (or a bounded window)."""
+        section = self._section(addr)
+        if section is None:
+            return addr, _read(self.bv, addr, LSDA_WINDOW)
+        if int(section.length) > self.limit:
+            return addr, _read(self.bv, addr, min(16 * LSDA_WINDOW, self.limit))
+        start = int(section.start)
+        if start not in self.cache:
+            self.cache[start] = (start, _read(self.bv, start, int(section.length)))
+        return self.cache[start]
 
 
 def _demangle_type(bv: Any, mangled: str) -> str | None:
@@ -1447,12 +1571,9 @@ class _CatchLocator:
             self.names[addr] = recover.normalize_symbol_name(_name_at(self.bv, addr)) in _BEGIN_CATCH
         return self.names[addr]
 
-    def locate(self, lsda: eh_frame.LSDA, site_pad: int) -> dict[int, int]:
-        if not self.enabled:
-            return {}
-        filters = {action.type_filter for site in lsda.call_sites if site.landing_pad_addr == site_pad
-                   for action in lsda.actions_for(site) if action.type_filter > 0}  # fmt: skip
-        if not filters:
+    def locate(self, filters: set[int], site_pad: int) -> dict[int, int]:
+        """Catch block of each type filter (``filters``: those of the call sites that land at ``site_pad``)."""
+        if not self.enabled or not filters:
             return {}
         functions = _functions_containing(self.bv, site_pad)
         if not functions:
@@ -1480,16 +1601,28 @@ def _lsda_regions(
     personality: str | None,
 ) -> None:
     blocks: dict[int, int] = {}
-    for pad in sorted({site.landing_pad_addr for site in lsda.call_sites if site.landing_pad_addr is not None}):
-        for type_filter, address in locator.locate(lsda, pad).items():
+    filters_by_pad: dict[int, set[int]] = {}
+    if locator.enabled:
+        for site in lsda.call_sites:  # one pass: the type filters of the call sites landing at each pad
+            if site.landing_pad_addr is None:
+                continue
+            filters = filters_by_pad.setdefault(site.landing_pad_addr, set())
+            filters.update(action.type_filter for action in lsda.actions_for(site) if action.type_filter > 0)
+    for pad in sorted(filters_by_pad):
+        for type_filter, address in locator.locate(filters_by_pad[pad], pad).items():
             if address != pad:
                 blocks[type_filter] = address
                 result.bump("catch blocks located")
     regions = recover.regions_from_lsda(
         lsda, function_addr=function_addr, include_cleanups=options.include_cleanups, type_name=namer, source=source,
-        personality=personality, catch_blocks=blocks or None,
+        personality=personality, catch_blocks=blocks or None, truncated=lambda: _note_lsda_cut(result),
     )  # fmt: skip
-    result.regions += regions
+    result.add(regions)
+
+
+def _note_lsda_cut(result: Recovery) -> None:
+    result.bump("LSDAs cut at the handler limit")
+    result.note(f"Only the first {recover.MAX_LSDA_HANDLERS} handlers of each LSDA were examined (limit).")
 
 
 def _personality_ok(name: str | None, where: str, result: Recovery) -> bool:
@@ -1500,8 +1633,16 @@ def _personality_ok(name: str | None, where: str, result: Recovery) -> bool:
     return True
 
 
-def _eh_frame_data(bv: Any, result: Recovery) -> tuple[int, bytes, eh_frame.EhFrameHdr | None] | None:
-    """``(address, bytes, header)`` of ``.eh_frame``, found by section or through ``.eh_frame_hdr``."""
+def _eh_frame_data(
+    bv: Any, result: Recovery | None, options: Options
+) -> tuple[int, bytes, eh_frame.EhFrameHdr | None] | None:
+    """``(address, bytes, header)`` of ``.eh_frame``, found by section or through ``.eh_frame_hdr``.
+
+    Sizes above ``options.max_image_bytes`` are not read: an error in
+    ``result``, or :class:`ImageTooLarge` without one.
+    """
+    sink = result if result is not None else Recovery()
+    limit = options.max_image_bytes
     hdr = None
     hdr_addr = None
     hdr_section = _find_section(bv, ".eh_frame_hdr")
@@ -1513,13 +1654,16 @@ def _eh_frame_data(bv: Any, result: Recovery) -> tuple[int, bytes, eh_frame.EhFr
         if segment is not None:
             hdr_addr, hdr_size = segment.vaddr, segment.memsz
     if hdr_addr is not None:
-        try:
-            hdr = eh_frame.parse_eh_frame_hdr(_read(bv, hdr_addr, hdr_size), _encoding_context(bv, hdr_addr))
-        except ParseError as exc:
-            result.error(f".eh_frame_hdr at {hdr_addr:#x}: {_where(exc, hdr_addr)}")
+        raw = _read_capped(bv, hdr_addr, hdr_size, limit, ".eh_frame_hdr", result)
+        if raw is not None:
+            try:
+                hdr = eh_frame.parse_eh_frame_hdr(raw, _encoding_context(bv, hdr_addr))
+            except ParseError as exc:
+                sink.error(f".eh_frame_hdr at {hdr_addr:#x}: {_where(exc, hdr_addr)}")
     section = _eh_frame_section(bv)
     if section is not None:
-        return int(section.start), _read(bv, int(section.start), int(section.length)), hdr
+        data = _read_capped(bv, int(section.start), int(section.length), limit, ".eh_frame", result)
+        return None if data is None else (int(section.start), data, hdr)
     if hdr is None:
         return None
     try:
@@ -1527,12 +1671,15 @@ def _eh_frame_data(bv: Any, result: Recovery) -> tuple[int, bytes, eh_frame.EhFr
         end = int(segment.end) if segment is not None else hdr.eh_frame_ptr + LSDA_WINDOW
     except Exception:
         end = hdr.eh_frame_ptr + LSDA_WINDOW
-    result.note(f".eh_frame located through .eh_frame_hdr at {hdr.eh_frame_ptr:#x} (the file has no section headers).")
-    return hdr.eh_frame_ptr, _read(bv, hdr.eh_frame_ptr, end - hdr.eh_frame_ptr), hdr
+    data = _read_capped(bv, hdr.eh_frame_ptr, end - hdr.eh_frame_ptr, limit, ".eh_frame", result)
+    if data is None:
+        return None
+    sink.note(f".eh_frame located through .eh_frame_hdr at {hdr.eh_frame_ptr:#x} (the file has no section headers).")
+    return hdr.eh_frame_ptr, data, hdr
 
 
 def _collect_eh_frame(bv: Any, options: Options, result: Recovery, progress: Progress, seen: set[int]) -> None:
-    located = _eh_frame_data(bv, result)
+    located = _eh_frame_data(bv, result, options)
     if located is None:
         return
     start, data, hdr = located
@@ -1557,15 +1704,19 @@ def _collect_eh_frame(bv: Any, options: Options, result: Recovery, progress: Pro
             except ParseError as exc:
                 result.error(f"FDE {fde_addr:#x} (listed in .eh_frame_hdr): {_where(exc, start)}")
     result.bump("FDEs", len(fdes))
-    windows = _SectionCache(bv)
+    if len(fdes) > options.max_entries:
+        result.capped("FDEs", options.max_entries, len(fdes))
+    windows = _SectionCache(bv, options.max_image_bytes)
     namer = _type_namer(bv)
     locator = _CatchLocator(bv, options.analyse_code)
     for index, fde in enumerate(fdes[: options.max_entries]):
         if index % 2048 == 0:
             progress.update(f"Exception Flow: FDE {index}/{len(fdes)}")
-            if progress.cancelled:
-                result.cancelled = True
-                return
+        if progress.cancelled:  # one LSDA can take long: poll on every one
+            result.cancelled = True
+            return
+        if result.full:
+            break
         if fde.lsda_ptr is None or fde.lsda_ptr in seen:
             continue
         seen.add(fde.lsda_ptr)
@@ -1578,10 +1729,10 @@ def _collect_eh_frame(bv: Any, options: Options, result: Recovery, progress: Pro
             lsda = eh_frame.parse_lsda(
                 window, fde.lsda_ptr - window_start, ctx.replace(data_addr=window_start, func_base=fde.initial_loc)
             )
+            _lsda_regions(bv, lsda, fde.initial_loc, options, result, namer, locator, "dwarf-lsda", personality)
         except ParseError as exc:
             result.error(f"LSDA {fde.lsda_ptr:#x} of {fde.initial_loc:#x}: {_where(exc, window_start)}")
             continue
-        _lsda_regions(bv, lsda, fde.initial_loc, options, result, namer, locator, "dwarf-lsda", personality)
     _note_locator(locator, result)
 
 
@@ -1599,22 +1750,29 @@ def _collect_compact_unwind(bv: Any, options: Options, result: Recovery, progres
         return
     base = _image_base(bv)
     start = int(section.start)
+    raw = _read_capped(bv, start, int(section.length), options.max_image_bytes, "__unwind_info", result)
+    if raw is None:
+        return
     try:
-        info = compact_unwind.parse_unwind_info(_read(bv, start, int(section.length)))
+        info = compact_unwind.parse_unwind_info(raw)
     except ParseError as exc:
         result.error(f"__unwind_info: {_where(exc, start)}")
         return
     result.bump("compact unwind entries", len(info.entries))
+    if len(info.lsdas) > options.max_entries:
+        result.capped("compact unwind LSDAs", options.max_entries, len(info.lsdas))
     ctx = _encoding_context(bv, start)
-    windows = _SectionCache(bv)
+    windows = _SectionCache(bv, options.max_image_bytes)
     namer = _type_namer(bv)
     locator = _CatchLocator(bv, options.analyse_code)
     for index, entry in enumerate(info.lsdas[: options.max_entries]):
         if index % 2048 == 0:
             progress.update(f"Exception Flow: compact unwind LSDA {index}/{len(info.lsdas)}")
-            if progress.cancelled:
-                result.cancelled = True
-                return
+        if progress.cancelled:  # one LSDA can take long: poll on every one
+            result.cancelled = True
+            return
+        if result.full:
+            break
         lsda_addr = base + entry.lsda_offset
         function = base + entry.function_offset
         if lsda_addr in seen:
@@ -1629,10 +1787,10 @@ def _collect_compact_unwind(bv: Any, options: Options, result: Recovery, progres
         window_start, window = windows.window(lsda_addr)
         try:
             lsda = eh_frame.parse_lsda(window, lsda_addr - window_start, ctx.replace(data_addr=window_start, func_base=function))
+            _lsda_regions(bv, lsda, function, options, result, namer, locator, "compact-unwind-lsda", personality)
         except ParseError as exc:
             result.error(f"LSDA {lsda_addr:#x} of {function:#x} (__unwind_info): {_where(exc, window_start)}")
             continue
-        _lsda_regions(bv, lsda, function, options, result, namer, locator, "compact-unwind-lsda", personality)
     _note_locator(locator, result)
 
 
@@ -1659,14 +1817,19 @@ def _collect_arm_ehabi(bv: Any, options: Options, result: Recovery, progress: Pr
         start, size = segment.vaddr, segment.memsz
         result.note(f".ARM.exidx located through PT_ARM_EXIDX at {start:#x}.")
     big = _big_endian(bv)
+    raw = _read_capped(bv, start, size, options.max_image_bytes, ".ARM.exidx", result)
+    if raw is None:
+        return
     try:
-        entries = arm_ehabi.parse_exidx(_read(bv, start, size), start, big_endian=big)
+        entries = arm_ehabi.parse_exidx(raw, start, big_endian=big)
     except ParseError as exc:
         result.error(f".ARM.exidx: {_where(exc, start)}")
         return
     result.bump(".ARM.exidx entries", len(entries))
+    if len(entries) > options.max_entries:
+        result.capped(".ARM.exidx entries", options.max_entries, len(entries))
     ctx = _encoding_context(bv, start)
-    windows = _SectionCache(bv)
+    windows = _SectionCache(bv, options.max_image_bytes)
     namer = _type_namer(bv)
     locator = _CatchLocator(bv, options.analyse_code)
     mode = _target2_mode(bv)
@@ -1674,9 +1837,11 @@ def _collect_arm_ehabi(bv: Any, options: Options, result: Recovery, progress: Pr
     for index, entry in enumerate(entries[: options.max_entries]):
         if index % 2048 == 0:
             progress.update(f"Exception Flow: .ARM.exidx {index}/{len(entries)}")
-            if progress.cancelled:
-                result.cancelled = True
-                return
+        if progress.cancelled:  # one LSDA can take long: poll on every one
+            result.cancelled = True
+            return
+        if result.full:
+            break
         if entry.extab_addr is None:
             continue
         window_start, window = windows.window(entry.extab_addr)
@@ -1700,10 +1865,10 @@ def _collect_arm_ehabi(bv: Any, options: Options, result: Recovery, progress: Pr
                 window, extab.lsda_addr - window_start, ctx.replace(data_addr=window_start, func_base=entry.function),
                 ttype_target2=mode,
             )  # fmt: skip
+            _lsda_regions(bv, lsda, entry.function, options, result, namer, locator, "arm-ehabi-lsda", personality)
         except ParseError as exc:
             result.error(f"LSDA {extab.lsda_addr:#x} of {entry.function:#x} (.ARM.extab): {_where(exc, window_start)}")
             continue
-        _lsda_regions(bv, lsda, entry.function, options, result, namer, locator, "arm-ehabi-lsda", personality)
     if compact:
         result.bump("EHABI compact model tables", compact)
         result.note(
@@ -1779,10 +1944,23 @@ def _label(handler: Any) -> str:
     }[handler.kind]
 
 
+_ONE_LINE = re.compile(r"[\x00-\x1f\x7f-\x9f  ]")
+
+
+def _one_line(text: str) -> str:
+    """``text`` with every control and line-separator character (anything ``splitlines`` splits on) as ``?``.
+
+    Names come from the binary; a line break in one would leave fragments
+    without the comment prefix that no later run or removal finds.
+    """
+    return _ONE_LINE.sub("?", text)
+
+
 def _comment_lines(regions: list[TryRegion]) -> dict[int, list[str]]:
     lines: dict[int, list[str]] = {}
 
     def add(addr: int, text: str) -> None:
+        text = _one_line(text)
         bucket = lines.setdefault(addr, [])
         if text not in bucket:
             bucket.append(text)
@@ -1916,11 +2094,11 @@ def _remove_tags(bv: Any, addr: int, tag_type: str) -> None:
 def _tag_plan(regions: list[TryRegion]) -> dict[tuple[int, str], str]:
     plan: dict[tuple[int, str], str] = {}
     for region in regions:
-        plan.setdefault((region.start_addr, TAG_TRY), f"try {region.span()}")
+        plan.setdefault((region.start_addr, TAG_TRY), _one_line(f"try {region.span()}"))
         for handler in region.handlers:
-            plan.setdefault((handler.addr, TAG_HANDLER), f"{_label(handler)} for {region.span()}")
+            plan.setdefault((handler.addr, TAG_HANDLER), _one_line(f"{_label(handler)} for {region.span()}"))
             if handler.filter_addr is not None:
-                plan.setdefault((handler.filter_addr, TAG_FILTER), f"SEH filter for {region.span()}")
+                plan.setdefault((handler.filter_addr, TAG_FILTER), _one_line(f"SEH filter for {region.span()}"))
     return plan
 
 
@@ -2017,21 +2195,38 @@ def store_recovery(bv: Any, result: Recovery) -> None:
         "stored": len(regions),
         "found": len(result.regions),
     }
+    state = {"format": STATE_FORMAT, "version": STATE_VERSION, "stored": len(regions), "found": len(result.regions),
+             "truncated": summary["truncated"]}  # fmt: skip
     bv.store_metadata(METADATA_REGIONS, regions_to_json(regions))
     bv.store_metadata(METADATA_SUMMARY, json.dumps(summary, sort_keys=True))
+    bv.store_metadata(METADATA_STATE, json.dumps(state, sort_keys=True))
+
+
+def _state_version(bv: Any) -> int:
+    """The layout version of the stored result: 0 when there is no readable state (stored before it existed)."""
+    try:
+        state = json.loads(bv.query_metadata(METADATA_STATE))
+    except Exception:  # missing or unreadable: the older layout
+        return 0
+    version = state.get("version") if isinstance(state, dict) else None
+    return version if isinstance(version, int) and not isinstance(version, bool) else 0
 
 
 def load_recovery(bv: Any) -> Recovery | None:
-    """The stored result of the last run, ``None`` if there is none (``ParseError`` if corrupt)."""
+    """The stored result of the last run, ``None`` if there is none (``ParseError`` if corrupt or too new)."""
     try:
         raw_regions = bv.query_metadata(METADATA_REGIONS)
     except KeyError:
         return None
+    except Exception as exc:  # the host could not hand the value over
+        raise ParseError(f"stored regions could not be read ({type(exc).__name__})") from None
+    if _state_version(bv) > STATE_VERSION:
+        raise ParseError("stored by a newer version of Exception Flow; run Recover again")
     regions = regions_from_json(raw_regions)
     result = Recovery(regions=regions)
     try:
         summary = json.loads(bv.query_metadata(METADATA_SUMMARY))
-    except (KeyError, TypeError, ValueError):
+    except Exception:  # missing, corrupt or too deeply nested: the regions are still usable
         summary = {}
     if isinstance(summary, dict):
         stats = summary.get("stats")
@@ -2070,6 +2265,7 @@ def apply_recovery(
         previous = None
     record = _applied_record(bv)
     new_record: dict[str, Any] = {
+        "version": STATE_VERSION,
         "comments": [],
         "tags": [],
         "functions": _int_list(record, "functions"),
@@ -2100,7 +2296,10 @@ def apply_recovery(
                     applied["comments"] += 1
                 new_record["comments"].append(addr)
             if options.add_tags and _ensure_tag_types(bv):
-                for (addr, tag_type), text in list(_tag_plan(result.regions).items())[:MAX_TAGS]:
+                tags = list(_tag_plan(result.regions).items())
+                if len(tags) > MAX_TAGS:
+                    result.capped("tags", MAX_TAGS, len(tags))
+                for (addr, tag_type), text in tags[:MAX_TAGS]:
                     tick("tags")
                     if _add_tag(bv, addr, tag_type, text):
                         applied["tags"] += 1
@@ -2124,7 +2323,7 @@ def apply_recovery(
                     new_record["symbols"].append(addr)
             new_record["functions"] += created
             if options.link_handlers:
-                for function_addr, from_addr, to_addr in _code_ref_plan(bv, result.regions)[:MAX_CODE_REFS]:
+                for function_addr, from_addr, to_addr in _code_ref_plan(bv, result.regions, tick, result):
                     tick("code references")
                     try:
                         bv.get_function_at(function_addr).add_user_code_ref(from_addr, to_addr)
@@ -2151,11 +2350,20 @@ def apply_recovery(
     return applied
 
 
-def _code_ref_plan(bv: Any, regions: list[TryRegion]) -> list[tuple[int, int, int]]:
-    """``(function, from, to)``: from each protected range's start to its handlers, in the owning function."""
+def _code_ref_plan(
+    bv: Any, regions: list[TryRegion], tick: Callable[[str], None] | None = None, result: Recovery | None = None
+) -> list[tuple[int, int, int]]:
+    """``(function, from, to)``: from each protected range's start to its handlers, in the owning function.
+
+    At most :data:`MAX_CODE_REFS` entries: planning stops there (each region
+    costs a Binary Ninja query) and ``result`` gets a note.  ``tick`` is called
+    for every region, so a cancel can stop it.
+    """
     plan: list[tuple[int, int, int]] = []
     seen: set[tuple[int, int]] = set()
     for region in regions:
+        if tick is not None:
+            tick("code references")
         if region.unattributed or region.function_addr is None:
             continue
         function = _containing_function(bv, region.start_addr)
@@ -2165,6 +2373,10 @@ def _code_ref_plan(bv: Any, regions: list[TryRegion]) -> list[tuple[int, int, in
             for target in (handler.addr, handler.filter_addr):
                 if target is None or (region.start_addr, target) in seen:
                     continue
+                if len(plan) >= MAX_CODE_REFS:
+                    if result is not None:
+                        result.capped("code references", MAX_CODE_REFS)
+                    return plan
                 seen.add((region.start_addr, target))
                 plan.append((int(function.start), region.start_addr, target))
     return plan
@@ -2217,7 +2429,8 @@ def remove_annotations(bv: Any, *, delete_functions: bool = False) -> dict[str, 
             kept_functions, kept_symbols = [], []
         bv.store_metadata(
             METADATA_APPLIED,
-            json.dumps({"comments": [], "tags": [], "functions": kept_functions, "symbols": kept_symbols, "code_refs": []}),
+            json.dumps({"version": STATE_VERSION, "comments": [], "tags": [], "functions": kept_functions,
+                        "symbols": kept_symbols, "code_refs": []}),  # fmt: skip
         )
         if previous is not None:
             for key in [key for key in previous.stats if key.startswith("applied ")]:
@@ -2411,14 +2624,15 @@ def _describe_funcinfo4(bv: Any, image: bytearray, base: int, rva: int) -> list[
     return lines
 
 
-def _lsda_function(bv: Any, addr: int) -> int | None:
+def _lsda_function(bv: Any, addr: int, options: Options) -> int | None:
     section = _eh_frame_section(bv)
     if section is None:
         return None
     ctx = _encoding_context(bv, int(section.start))
+    data = _read_capped(bv, int(section.start), int(section.length), options.max_image_bytes, ".eh_frame") or b""
     frames = eh_frame.parse_eh_frame_section(
-        _read(bv, int(section.start), int(section.length)), int(section.start), address_size=ctx.address_size,
-        big_endian=ctx.big_endian, text_base=ctx.text_base, data_base=ctx.data_base,
+        data, int(section.start), address_size=ctx.address_size, big_endian=ctx.big_endian, text_base=ctx.text_base,
+        data_base=ctx.data_base,
     )  # fmt: skip
     return next((fde.initial_loc for fde in frames.fdes if fde.lsda_ptr == addr), None)
 
@@ -2434,15 +2648,15 @@ def describe_at(bv: Any, addr: int, kind: str, options: Options | None = None) -
     except ImageTooLarge:
         raise
     except ParseError as exc:
-        raise _relocated(exc, _error_base(bv, addr, kind, base)) from None
+        raise _relocated(exc, _error_base(bv, addr, kind, base, options)) from None
 
 
-def _error_base(bv: Any, addr: int, kind: str, base: int) -> int:
-    """What the offsets in a ``ParseError`` from ``kind`` are relative to."""
+def _error_base(bv: Any, addr: int, kind: str, base: int, options: Options) -> int:
+    """What the offsets in a ``ParseError`` from ``kind`` are relative to (found without reading any data)."""
     if kind in ("unwind", "arm64_xdata", "funcinfo", "funcinfo4") and is_pe(bv):
         return base
     if kind in ("fde", "lsda", "exidx"):
-        return _SectionCache(bv).window(addr)[0]
+        return _SectionCache(bv, options.max_image_bytes).start_of(addr)
     return addr
 
 
@@ -2487,7 +2701,8 @@ def _describe_at(bv: Any, addr: int, kind: str, options: Options, base: int) -> 
         if _is_x86(bv):
             return "FuncInfo", describe_funcinfo(cxx_eh.parse_funcinfo(image, addr - base, x64=False, base=base), 0, base)
         return "FuncInfo", describe_funcinfo(cxx_eh.parse_funcinfo(image, addr - base, x64=True), base, base)
-    window_start, window = _SectionCache(bv).window(addr)
+    sections = _SectionCache(bv, options.max_image_bytes)
+    window_start, window = sections.window(addr)
     if kind == "fde":
         fde = eh_frame.parse_fde(window, addr - window_start, _encoding_context(bv, window_start))
         return "FDE", describe_fde(fde, window_start)
@@ -2498,18 +2713,18 @@ def _describe_at(bv: Any, addr: int, kind: str, options: Options, base: int) -> 
         extab = None
         lines: list[str] = []
         if entry[0].extab_addr is not None:
-            extab_start, extab_window = _SectionCache(bv).window(entry[0].extab_addr)
+            extab_start, extab_window = sections.window(entry[0].extab_addr)
             extab = arm_ehabi.parse_extab_entry(extab_window, entry[0].extab_addr - extab_start, extab_start, big_endian=_big_endian(bv))
         lines += describe_exidx(entry[0], extab)
         if extab is not None and extab.model == "generic":
-            lsda_start, lsda_window = _SectionCache(bv).window(extab.lsda_addr)
+            lsda_start, lsda_window = sections.window(extab.lsda_addr)
             lsda = eh_frame.parse_lsda(
                 lsda_window, extab.lsda_addr - lsda_start, _encoding_context(bv, lsda_start, entry[0].function),
                 ttype_target2=_target2_mode(bv),
             )  # fmt: skip
             lines += describe_lsda(lsda, lsda_start)
         return ".ARM.exidx entry", lines
-    func_base = _lsda_function(bv, addr)
+    func_base = _lsda_function(bv, addr, options)
     lsda = eh_frame.parse_lsda(window, addr - window_start, _encoding_context(bv, window_start, func_base))
     lines = describe_lsda(lsda, window_start)
     if func_base is None:
@@ -2543,7 +2758,7 @@ def _describe_handler_data(bv: Any, image: bytearray, base: int, handler_rva: in
     return lines
 
 
-def _function_pe(bv: Any, function: Any, options: Options) -> list[str]:
+def _function_pe(bv: Any, function: Any, options: Options, progress: Progress) -> list[str]:
     base = _image_base(bv)
     image = _image_bytes(bv, base, options.max_image_bytes)
     location = _exception_directory(bv, image, base)
@@ -2556,7 +2771,9 @@ def _function_pe(bv: Any, function: Any, options: Options) -> list[str]:
     lines: list[str] = []
     kinds = _PdataKinds(bv, image, base, "aarch64" if _is_arm64(bv) else "x86_64", options)
     if _is_arm64(bv):
-        for entry in arm64_unwind.parse_arm64_pdata(table, start):
+        for index, entry in enumerate(arm64_unwind.parse_arm64_pdata(table, start)):
+            if index % 2048 == 0 and progress.cancelled:
+                return lines
             if entry.begin != begin and not any(lo <= entry.begin < hi for lo, hi in ranges):
                 continue
             lines += [""] + describe_runtime_function(entry, base)
@@ -2571,7 +2788,9 @@ def _function_pe(bv: Any, function: Any, options: Options) -> list[str]:
             if xdata.handler_rva is not None and xdata.handler_data is not None:
                 lines += _describe_handler_data(bv, image, base, xdata.handler_rva, xdata.handler_data, entry.begin, kinds)
         return lines
-    for entry in unwind_x64.parse_pdata(table, start):
+    for index, entry in enumerate(unwind_x64.parse_pdata(table, start)):
+        if index % 2048 == 0 and progress.cancelled:  # every entry's chain is followed: poll
+            return lines
         if entry.begin != begin and not any(lo <= entry.begin < hi for lo, hi in ranges) and _primary_begin(image, entry) != begin:
             continue
         lines += [""] + describe_runtime_function(entry, base)
@@ -2588,12 +2807,16 @@ def _function_pe(bv: Any, function: Any, options: Options) -> list[str]:
     return lines
 
 
-def _function_x86(bv: Any, function: Any, options: Options) -> list[str]:
+def _function_x86(bv: Any, function: Any, options: Options, progress: Progress) -> list[str]:
     base = _image_base(bv)
     image = _image_bytes(bv, base, options.max_image_bytes)
-    found = _x86_sites(bv, image, base, Recovery(), Progress())
-    sites, codes = found if found is not None else ([], [])
-    owners = _stub_owners(sites, codes)
+    found = _x86_sites(bv, image, base, Recovery(), progress)
+    if found is None:  # cancelled while scanning the code
+        return []
+    sites, codes = found
+    owners = _stub_owners(sites, codes, lambda: progress.cancelled)
+    if progress.cancelled:
+        return []
     lines: list[str] = []
     ranges = _function_ranges(function) or [(int(function.start), int(function.start) + 1)]
 
@@ -2629,11 +2852,12 @@ def _function_x86(bv: Any, function: Any, options: Options) -> list[str]:
     return lines
 
 
-def _function_dwarf(bv: Any, function: Any) -> list[str]:
+def _function_dwarf(bv: Any, function: Any, options: Options) -> list[str]:
     start = int(function.start)
     lines: list[str] = []
-    result = Recovery()
-    located = _eh_frame_data(bv, result)
+    limit = options.max_image_bytes
+    sections = _SectionCache(bv, limit)
+    located = _eh_frame_data(bv, None, options)
     if located is not None:
         frame_start, data, hdr = located
         ctx = _encoding_context(bv, frame_start)
@@ -2653,7 +2877,7 @@ def _function_dwarf(bv: Any, function: Any) -> list[str]:
         for fde in fdes:
             lines += [""] + describe_fde(fde, frame_start)
             if fde.lsda_ptr is not None:
-                window_start, window = _SectionCache(bv).window(fde.lsda_ptr)
+                window_start, window = sections.window(fde.lsda_ptr)
                 try:
                     lsda = eh_frame.parse_lsda(window, fde.lsda_ptr - window_start, ctx.replace(data_addr=window_start, func_base=fde.initial_loc))
                     lines += describe_lsda(lsda, window_start)
@@ -2662,8 +2886,9 @@ def _function_dwarf(bv: Any, function: Any) -> list[str]:
     section = _find_section(bv, "__unwind_info")
     if section is not None:
         base = _image_base(bv)
+        raw = _read_capped(bv, int(section.start), int(section.length), limit, "__unwind_info") or b""
         try:
-            info = compact_unwind.parse_unwind_info(_read(bv, int(section.start), int(section.length)))
+            info = compact_unwind.parse_unwind_info(raw)
         except ParseError as exc:
             info = None
             lines.append(f"__unwind_info: {_where(exc, int(section.start))}")
@@ -2673,7 +2898,7 @@ def _function_dwarf(bv: Any, function: Any) -> list[str]:
             lines += ["", f"__unwind_info entry: encoding {entry.encoding:#010x}, personality index {entry.personality_index}"]
             for lsda_entry in info.lsdas:
                 if lsda_entry.function_offset == entry.function_offset:
-                    window_start, window = _SectionCache(bv).window(base + lsda_entry.lsda_offset)
+                    window_start, window = sections.window(base + lsda_entry.lsda_offset)
                     try:
                         lsda = eh_frame.parse_lsda(window, base + lsda_entry.lsda_offset - window_start,
                                                    _encoding_context(bv, window_start, start))  # fmt: skip
@@ -2682,28 +2907,37 @@ def _function_dwarf(bv: Any, function: Any) -> list[str]:
                         lines.append(_where(exc, window_start))
     exidx = _find_section(bv, ".ARM.exidx")
     if exidx is not None:
+        raw = _read_capped(bv, int(exidx.start), int(exidx.length), limit, ".ARM.exidx") or b""
         try:
-            entries = arm_ehabi.parse_exidx(_read(bv, int(exidx.start), int(exidx.length)), int(exidx.start), big_endian=_big_endian(bv))
+            entries = arm_ehabi.parse_exidx(raw, int(exidx.start), big_endian=_big_endian(bv))
         except ParseError as exc:
             entries = []
             lines.append(f".ARM.exidx: {_where(exc, int(exidx.start))}")
         for entry in entries:
             if entry.function == start & ~1:
                 with contextlib.suppress(ParseError):
-                    lines += [""] + _describe_at(bv, entry.entry_addr, "exidx", Options(), _image_base(bv))[1]
+                    lines += [""] + _describe_at(bv, entry.entry_addr, "exidx", options, _image_base(bv))[1]
     return lines
 
 
-def describe_function(bv: Any, function: Any, options: Options | None = None) -> tuple[str, list[str]]:
-    """Every piece of exception metadata that belongs to ``function``, decoded."""
+def describe_function(
+    bv: Any, function: Any, options: Options | None = None, progress: Progress | None = None
+) -> tuple[str, list[str]]:
+    """Every piece of exception metadata that belongs to ``function``, decoded.
+
+    ``progress`` reports a cancel; the lines are then incomplete.
+    """
     options = options or Options()
+    progress = progress or Progress()
     lines: list[str] = []
     if is_pe(bv) and (_is_x64(bv) or _is_arm64(bv)):
-        lines += _function_pe(bv, function, options)
+        lines += _function_pe(bv, function, options, progress)
     elif is_pe(bv) and _is_x86(bv):
-        lines += _function_x86(bv, function, options)
+        lines += _function_x86(bv, function, options, progress)
+    if progress.cancelled:
+        return "Exception metadata", lines
     if has_eh_frame(bv):
-        lines += _function_dwarf(bv, function)
+        lines += _function_dwarf(bv, function, options)
     while lines and lines[0] == "":
         lines.pop(0)
     if not lines:

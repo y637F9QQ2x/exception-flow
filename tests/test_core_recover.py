@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import random
 import struct
+import time
 
 import pytest
 
@@ -32,8 +34,11 @@ from exception_flow.core.cxx_eh import (
     parse_funcinfo,
     parse_funcinfo4,
 )
+from exception_flow.core import recover
 from exception_flow.core.eh_frame import LSDA, ActionRecord, CallSite
-from exception_flow.core.models import Handler, TryRegion
+from exception_flow.core.errors import ParseError
+from exception_flow.core.flow import chain_runs
+from exception_flow.core.models import MAX_DETAIL_ITEMS, MAX_TYPE_NAME, Handler, TryRegion
 from exception_flow.core.recover import (
     X86Site,
     branch_target,
@@ -56,6 +61,7 @@ from exception_flow.core.recover import (
     stub_owner,
     summarize,
     try_block_handlers,
+    windowed_matches,
 )
 from exception_flow.core.seh_x86 import ScopeEntry
 from exception_flow.core.unwind_x64 import CScopeRecord, parse_c_scope_table
@@ -527,3 +533,246 @@ def test_scan_x86_sites_caps_every_pattern():
                          for i in range(4))  # fmt: skip
     assert len(scan_x86_sites(push_call, base, {0x402000: "eh4"}, max_sites=2)) == 2
     assert len(scan_x86_sites(push_call, base, {}, candidates={0x402000}, max_sites=1)) == 1
+
+
+# --------------------------------------------- state runs: grouped, capped and exact
+
+
+def _old_regions_from_funcinfo(info: FuncInfo, runs: list, function_range: tuple[int, int]) -> list[TryRegion]:
+    """The original formulation: one chain_runs pass over every run per try block."""
+    source = "msvc-fh4" if info.version == 4 else "msvc-fh3"
+    flags = recover._funcinfo_flags(info)
+    regions = []
+    for block in info.try_blocks:
+        handlers = try_block_handlers(block, 0)
+        ranges = chain_runs(runs, block.covers) if runs else []
+        if ranges:
+            regions += [TryRegion(start, end, list(handlers), source, 0x1000, block.try_low, flags=flags) for start, end in ranges]
+        else:
+            regions.append(TryRegion(*function_range, handlers, source, 0x1000, block.try_low, flags=flags + ("approximate",)))
+    return regions
+
+
+def _old_regions_from_unwind_map(info: FuncInfo, runs: list, function_range: tuple[int, int]) -> list[TryRegion]:
+    source = "msvc-fh4" if info.version == 4 else "msvc-fh3"
+    flags = recover._funcinfo_flags(info)
+    chains = [recover._unwind_chain(info, state) for state in range(len(info.unwind_map))]
+    regions = []
+    for state, entry in enumerate(info.unwind_map):
+        if not entry.action or entry.kind == UW4_NO_UW:
+            continue
+        handler = Handler(entry.action, "cleanup", object_offset=entry.object_offset)
+        ranges = (chain_runs(runs, lambda current, state=state: 0 <= current < len(chains) and state in chains[current])
+                  if runs else [])  # fmt: skip
+        if ranges:
+            regions += [TryRegion(start, end, [handler], source, 0x1000, state, flags=flags) for start, end in ranges]
+        else:
+            regions.append(TryRegion(*function_range, [handler], source, 0x1000, state, flags=flags + ("approximate",)))
+    return regions
+
+
+def _old_regions_from_scope_entries(entries: list, runs: list, function_range: tuple[int, int]) -> list[TryRegion]:
+    chains = [recover._scope_chain(entries, level) for level in range(len(entries))]
+    regions = []
+    for level, entry in enumerate(entries):
+        handler = Handler(entry.handler_addr, "finally") if entry.is_finally else Handler(entry.handler_addr, "except", None,
+                                                                                            entry.filter_addr)  # fmt: skip
+        enclosing = entry.enclosing_level if 0 <= entry.enclosing_level < len(entries) else None
+        ranges = (chain_runs(runs, lambda state, level=level: 0 <= state < len(chains) and level in chains[state])
+                  if runs else [])  # fmt: skip
+        if not ranges:
+            regions.append(TryRegion(*function_range, [handler], "x86-eh4", 0x1000, level, flags=("approximate",),
+                                     enclosing=enclosing))  # fmt: skip
+            continue
+        regions += [TryRegion(start, end, [handler], "x86-eh4", 0x1000, level, enclosing=enclosing) for start, end in ranges]
+    return regions
+
+
+def _random_runs(rng: random.Random) -> list[tuple[int, int, int]]:
+    runs = []
+    position = 0x1010
+    for _ in range(rng.randint(0, 14)):
+        start = position + rng.choice((0, 0, 0, 2))  # mostly adjacent, sometimes a gap
+        end = start + rng.randint(1, 8)
+        runs.append((start, end, rng.randint(-2, 8)))
+        position = end if rng.random() < 0.85 else start  # and sometimes an overlap
+    runs += rng.sample(runs, min(len(runs), rng.randint(0, 2)))  # duplicates
+    rng.shuffle(runs)
+    return runs
+
+
+def test_grouped_state_runs_equal_the_original_formulation():
+    rng = random.Random(2026)
+    whole = (0x1000, 0x1100)
+    for _ in range(400):
+        runs = _random_runs(rng)
+        blocks = []
+        for index in range(rng.randint(0, 5)):
+            low = rng.randint(-2, 8)
+            blocks.append(TryBlockMap(low, low + rng.randint(-1, 4), 0, [HandlerType(0, None, 0, 0x5000 + index)]))
+        unwind = [UnwindMapEntry(rng.randint(-2, 9), rng.choice((0, 0x6000 + state))) for state in range(rng.randint(0, 9))]
+        info = FuncInfo(3, 0x19930522, len(unwind), unwind, blocks, [])
+        assert regions_from_funcinfo(info, function_addr=0x1000, function_range=whole, state_runs=runs) == \
+            _old_regions_from_funcinfo(info, runs, whole)  # fmt: skip
+        assert regions_from_unwind_map(info, function_addr=0x1000, function_range=whole, state_runs=runs) == \
+            _old_regions_from_unwind_map(info, runs, whole)  # fmt: skip
+        entries = [ScopeEntry(rng.randint(-2, 7), rng.choice((0, 0x7000 + level)), 0x7100 + level) for level in range(rng.randint(0, 7))]
+        assert regions_from_scope_entries(entries, *whole, "x86-eh4", runs=runs, function_addr=0x1000) == \
+            _old_regions_from_scope_entries(entries, runs, whole)  # fmt: skip
+
+
+def test_funcinfo_regions_reject_tables_that_cover_too_much():
+    # Every try block covers state 0, which half of the IP map uses: 65536 blocks x 32768 runs if followed.
+    entries = [IPStateEntry(0x1000 + 2 * index, -1 if index % 2 else 0) for index in range(0x10000)]
+    blocks = [TryBlockMap(0, 0, 0, [HandlerType(0, None, 0, 0x5000)])] * 0x10000
+    info = FuncInfo(4, 0, 1, [UnwindMapEntry(-1, 0)], blocks, entries)
+    started = time.monotonic()
+    with pytest.raises(ParseError, match="FuncInfo try blocks cover more than"):
+        regions_from_funcinfo(info, image_base=0x140000000, chunk_end=lambda ip: 0x1000 + 2 * 0x10000)
+    # A linear unwind chain of 0x40000 states: the chains alone would hold 0x40000**2 / 2 entries.
+    unwind = [UnwindMapEntry(state - 1, 0x6000) for state in range(0x40000)]
+    deep = FuncInfo(4, 0, 0x40000, unwind, [], [IPStateEntry(0x1000, 0x3FFFE), IPStateEntry(0x1010, 0x3FFFF)])
+    with pytest.raises(ParseError, match="unwind chains hold more than"):
+        regions_from_unwind_map(deep, chunk_end=lambda ip: 0x1020)
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    small = [IPStateEntry(0x1000 + 2 * index, -1 if index % 2 else 0) for index in range(64)]
+    assert len(regions_from_funcinfo(FuncInfo(4, 0, 1, [], blocks[:4], small), chunk_end=lambda ip: 0x1080)) == 4 * 32
+
+
+def test_funcinfo_work_limit_is_read_at_call_time(monkeypatch):
+    runs = [(0x10, 0x20, 0), (0x20, 0x30, 1), (0x30, 0x40, 0)]
+    info = FuncInfo(3, 0x19930522, 2, [UnwindMapEntry(-1, 0x500), UnwindMapEntry(0, 0x600)],
+                    [TryBlockMap(0, 1, 1, [HandlerType(0, None, 0, 0x5000)])], [])  # fmt: skip
+    monkeypatch.setattr(recover, "MAX_FUNCINFO_RANGES", 2)
+    with pytest.raises(ParseError, match="FuncInfo try blocks cover more than 2 state runs"):
+        regions_from_funcinfo(info, state_runs=runs)  # one block covering three runs
+    with pytest.raises(ParseError, match="unwind chains hold more than 2 entries"):
+        regions_from_unwind_map(info, state_runs=runs)  # the chains of states 0 and 1: 1 + 2 entries
+    monkeypatch.setattr(recover, "MAX_FUNCINFO_RANGES", 3)
+    assert len(regions_from_funcinfo(info, state_runs=runs)) == 1
+    with pytest.raises(ParseError, match="unwind actions cover more than 3 state runs"):
+        regions_from_unwind_map(info, state_runs=runs)  # the chains fit; the runs they cover (3 + 1) do not
+    entries = [ScopeEntry(-1, 0, 0x7000), ScopeEntry(0, 0, 0x7010)]
+    with pytest.raises(ParseError, match="x86 try levels cover more than 3 state runs"):
+        regions_from_scope_entries(entries, 0, 0x100, "x86-eh4", runs=runs)
+
+
+# ------------------------------------------------- bounded names and specs
+
+
+def test_long_names_and_specifications_are_bounded():
+    block = TryBlockMap(1, 1, 1, [HandlerType(9, ".x", 0, 0x3000, 0x9000)])
+    (handler,) = try_block_handlers(block, 0, type_namer=lambda raw: "N" * 5000)
+    assert len(handler.type_name) == MAX_TYPE_NAME and handler.type_name.endswith("NNN...")
+    sites = [CallSite(0, 4, 0x40, 1, 0x1000, 0x1040), CallSite(4, 4, 0x50, 3, 0x1004, 0x1050),
+             CallSite(8, 0x10, 0x60, 1, 0xFFFFFFFFFFFFFFF8, 0x1060)]  # the last one ends past the address space
+    actions = [ActionRecord(0, 1, 0), ActionRecord(2, -1, 0)]
+    lsda = LSDA(0, 0x1000, 0xFF, 0x9B, 1, sites, actions, [0x6000], spec_values=[(-1, list(range(0x7000, 0x7000 + 300)))])
+    regions = regions_from_lsda(lsda, type_name=lambda value, indirect: "T" * 5000 if value == 0x6000 else None,
+                                personality="P" * 5000)  # fmt: skip
+    assert [r.state for r in regions] == [0, 1]
+    assert len(regions[0].handlers[0].type_name) == MAX_TYPE_NAME and len(regions[0].personality) == MAX_TYPE_NAME
+    spec = regions[1].handlers[0].spec_types
+    assert len(spec) == MAX_DETAIL_ITEMS and spec[0] == "0x7000" and spec[-2] == f"{0x7000 + 254:#x}"
+    assert spec[-1] == "... 45 more"
+    exact = LSDA(0, 0x1000, 0xFF, 0x9B, 1, sites[1:2], actions, [], spec_values=[(-1, list(range(MAX_DETAIL_ITEMS)))])
+    assert len(regions_from_lsda(exact)[0].handlers[0].spec_types) == MAX_DETAIL_ITEMS  # exactly the limit: kept whole
+
+
+def test_regions_from_lsda_reports_its_handler_budget():
+    cut: list[int] = []
+    regions = regions_from_lsda(_lsda(), include_cleanups=True, max_handlers=3, truncated=lambda: cut.append(1))
+    assert len(regions) == 2 and cut == [1]
+    regions_from_lsda(_lsda(), include_cleanups=True, truncated=lambda: cut.append(2))
+    assert cut == [1]  # within the budget: not called
+
+
+# --------------------------------------------------- windowed regex scans
+
+
+def _instances(rng: random.Random) -> dict[str, list[bytes]]:
+    def word() -> bytes:
+        return bytes(rng.getrandbits(8) for _ in range(4))
+
+    return {
+        "push_call": [b"\x68" + word() + b"\xe8" + word()],
+        "push_push": [b"\x68" + word() + b"\x68" + word()],
+        "mov_jmp": [b"\xb8" + word() + b"\xe9" + word(), b"\xb8" + word() + b"\xeb" + word()[:1],
+                    b"\xb8" + word() + b"\xff\x25" + word()],  # fmt: skip
+        "immediate": [b"\x68" + word(), b"\xb8" + word()],
+        "adapter_push_call": [b"\x68" + word() + b"\xe8" + word()],
+    }
+
+
+def _patterns():
+    from exception_flow import bn_adapter
+
+    return {
+        "push_call": (recover._PUSH_CALL, recover._PUSH_CALL_REACH),
+        "push_push": (recover._PUSH_PUSH, recover._PUSH_PUSH_REACH),
+        "mov_jmp": (recover._MOV_JMP, recover._MOV_JMP_REACH),
+        "immediate": (recover._IMMEDIATE, recover._IMMEDIATE_REACH),
+        "adapter_push_call": (bn_adapter._PUSH_CALL, bn_adapter._PUSH_CALL_REACH),
+    }
+
+
+def _found(matches) -> list:
+    return [(match.start(), match.groups()) for match in matches]
+
+
+@pytest.mark.parametrize("name", ["push_call", "push_push", "mov_jmp", "immediate", "adapter_push_call"])
+def test_windowed_scan_matches_a_whole_buffer_scan(name):
+    pattern, reach = _patterns()[name]
+    rng = random.Random(f"windowed-{name}")
+    window = 16
+    straddling = 0
+    for instance in _instances(rng)[name]:
+        assert reach == max(len(item) for item in _instances(random.Random(0))[name]) - 1  # the documented reach
+        for boundary in range(window, 5 * window, window):
+            for offset in range(boundary - len(instance), boundary + 2):  # starts before, across and after the edge
+                code = bytearray(rng.getrandbits(8) for _ in range(6 * window))
+                code[offset : offset + len(instance)] = instance
+                code = bytes(code)
+                expected = _found(pattern.finditer(code))
+                assert _found(windowed_matches(pattern, code, reach, window=window)) == expected
+                assert _found(windowed_matches(pattern, code, reach)) == expected  # the default window
+                if _found(windowed_matches(pattern, code, reach - 1, window=window)) != expected:
+                    straddling += 1  # a reach one short misses matches: the planted ones really cross edges
+    assert straddling
+    noise = bytes(random.Random(7).getrandbits(8) for _ in range(4096))
+    assert _found(windowed_matches(pattern, noise, reach, window=window)) == _found(pattern.finditer(noise))
+    assert list(windowed_matches(pattern, b"", reach, window=window)) == []
+    with pytest.raises(ValueError):
+        list(windowed_matches(pattern, noise, reach, window=0))
+
+
+def test_x86_scans_do_not_depend_on_the_window(monkeypatch):
+    image = sparse_image(X86_CHUNKS)
+    code = bytes(image[0x1000:0x15000])
+    base = IMAGE_BASE_X86 + 0x1000
+    targets = {X86_SEH_PROLOG4: "eh4", X86_CXX_FRAME_HANDLER3: "cxx3"}
+    noise = bytes(random.Random(11).getrandbits(8) for _ in range(0x3000))
+    default = [(scan_x86_sites(blob, base, targets, candidates={0x401380}), immediate_sites(blob, base)) for blob in (code, noise)]
+    monkeypatch.setattr(recover, "SCAN_WINDOW", 16)
+    assert [(scan_x86_sites(blob, base, targets, candidates={0x401380}), immediate_sites(blob, base))
+            for blob in (code, noise)] == default  # fmt: skip
+    assert default[0][0]  # the real image has sites
+
+
+def test_x86_scans_stop_when_cancelled(monkeypatch):
+    monkeypatch.setattr(recover, "SCAN_WINDOW", 16)
+    base = 0x401000
+    code = bytearray(0x40)
+    code[0x20:0x25] = b"\x68" + struct.pack("<I", 0x41B098)  # in the third window
+    code[0x25:0x2A] = b"\xe8" + struct.pack("<i", 0x401380 - (base + 0x2A))
+    code = bytes(code)
+    assert scan_x86_sites(code, base, {0x401380: "eh4"}) == [X86Site("eh4", 0x401020, 0x41B098)]
+    asked: list[int] = []
+
+    def cancelled() -> bool:
+        asked.append(1)
+        return True
+
+    assert scan_x86_sites(code, base, {0x401380: "eh4"}, cancelled=cancelled) == []  # stopped after the first window
+    assert immediate_sites(code, base) and immediate_sites(code, base, cancelled=cancelled) == {}
+    assert asked

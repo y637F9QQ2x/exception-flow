@@ -6,23 +6,27 @@ routines by name and to pick immediate operands out of x86 code.
 
 from __future__ import annotations
 
+import bisect
 import re
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Iterator, Mapping, Sequence
 
 from .cxx_eh import UW4_NO_UW, FuncInfo, IPStateEntry, TryBlockMap
 from .demangle import catch_declarator, pretty_rtti_name
 from .eh_frame import LSDA
+from .errors import ParseError
 from .flow import chain_runs
-from .models import Handler, TryRegion
+from .models import MAX_DETAIL_ITEMS, MAX_TYPE_NAME, Handler, TryRegion
 from .seh_x86 import ScopeEntry
 from .unwind_x64 import CScopeRecord
 
 __all__ = [
     "GCC_COMPATIBLE_PERSONALITIES",
     "INCOMPATIBLE_PERSONALITIES",
+    "MAX_FUNCINFO_RANGES",
     "MAX_LSDA_HANDLERS",
     "MAX_X86_SITES",
+    "SCAN_WINDOW",
     "X86Site",
     "branch_target",
     "branch_target_arm64",
@@ -44,16 +48,27 @@ __all__ = [
     "stub_owner",
     "summarize",
     "try_block_handlers",
+    "windowed_matches",
 ]
 
 MAX_LSDA_HANDLERS = 0x40000
 MAX_X86_SITES = 0x40000
+MAX_FUNCINFO_RANGES = 0x40000
+"""Most state runs the try blocks (or unwind/scope chains) of one table may cover in total."""
+SCAN_WINDOW = 1 << 20
+"""Bytes searched per regular-expression call (see :func:`windowed_matches`)."""
 
+# Each lookahead's reach is its longest possible match minus one (see windowed_matches).
 _PUSH_CALL = re.compile(rb"(?=\x68(.{4})\xe8(.{4}))", re.DOTALL)
+_PUSH_CALL_REACH = 9  # 10 bytes
 _PUSH_PUSH = re.compile(rb"(?=\x68(.{4})\x68(.{4}))", re.DOTALL)
+_PUSH_PUSH_REACH = 9  # 10 bytes
 _MOV_JMP = re.compile(rb"(?=\xb8(.{4})(?:\xe9(.{4})|\xeb(.)|\xff\x25(.{4})))", re.DOTALL)
+_MOV_JMP_REACH = 10  # at most 11 bytes: b8 imm32 ff25 imm32
 _IMMEDIATE = re.compile(rb"(?=[\x68\xb8](.{4}))", re.DOTALL)
+_IMMEDIATE_REACH = 4  # 5 bytes
 _FS0_ACCESS = (b"\x64\xa1\x00\x00\x00\x00", b"\x64\xff\x35\x00\x00\x00\x00")
+_MAX_ADDRESS = 0xFFFFFFFFFFFFFFFF
 
 
 @dataclass(frozen=True)
@@ -81,6 +96,40 @@ def _s32(raw: bytes) -> int:
     return int.from_bytes(raw, "little", signed=True)
 
 
+def windowed_matches(
+    pattern: re.Pattern[bytes],
+    code: bytes,
+    reach: int,
+    *,
+    window: int | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> Iterator[re.Match[bytes]]:
+    """The matches of ``pattern.finditer(code)``, searched one window at a time.
+
+    One ``finditer`` call over a large buffer holds the interpreter lock until
+    its next match, which can be at the end of the buffer.  Each window
+    ``[position, stop)`` is searched in ``code[position:stop + reach]``, and a
+    match that starts at ``stop`` or later is left to the next window.  With
+    ``reach`` = the longest possible match minus one, every match that starts
+    inside a window is complete in its search range, so the result is exactly
+    that of one scan over ``code``.  ``window`` defaults to :data:`SCAN_WINDOW`
+    (read at call time); ``cancelled()`` is asked after every window and ends
+    the scan early when it returns true.
+    """
+    size = len(code)
+    step = SCAN_WINDOW if window is None else window
+    if step <= 0:
+        raise ValueError("the scan window must be positive")
+    for position in range(0, size, step):
+        stop = min(size, position + step)
+        for match in pattern.finditer(code, position, min(size, stop + reach)):
+            if match.start() >= stop:
+                break
+            yield match
+        if cancelled is not None and cancelled():
+            return
+
+
 def scan_x86_sites(
     code: bytes,
     code_addr: int,
@@ -89,6 +138,7 @@ def scan_x86_sites(
     max_sites: int = MAX_X86_SITES,
     candidates: Iterable[int] = (),
     funcinfo_at: Callable[[int], bool] | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> list[X86Site]:
     """Find the instructions that pass EH tables to handler routines.
 
@@ -104,6 +154,9 @@ def scan_x86_sites(
     * ``mov eax, FuncInfo`` followed by ``jmp rel32``, ``jmp rel8`` or ``jmp [slot]``
       to ``__CxxFrameHandler3`` - or to anything when ``funcinfo_at`` confirms the
       FuncInfo magic number.
+
+    The code is searched in windows (:func:`windowed_matches`); ``cancelled()``
+    is asked after each one and stops the scan early (the result is then partial).
     """
     found: dict[tuple[str, int, int], X86Site] = {}
     maybe = set(candidates)
@@ -111,7 +164,7 @@ def scan_x86_sites(
     def add(kind: str, site: int, table: int, handler: int | None) -> None:
         found.setdefault((kind, site, table), X86Site(kind, site, table, handler))
 
-    for match in _PUSH_CALL.finditer(code):
+    for match in windowed_matches(_PUSH_CALL, code, _PUSH_CALL_REACH, cancelled=cancelled):
         target = (code_addr + match.start() + 10 + _s32(match.group(2))) & 0xFFFFFFFF
         kind = targets.get(target)
         if kind in ("eh3", "eh4"):
@@ -120,7 +173,7 @@ def scan_x86_sites(
             add("seh", code_addr + match.start(), _u32(match.group(1)), target)
         if len(found) > max_sites:
             break
-    for match in _PUSH_PUSH.finditer(code):
+    for match in windowed_matches(_PUSH_PUSH, code, _PUSH_PUSH_REACH, cancelled=cancelled):
         handler = _u32(match.group(2))
         kind = targets.get(handler)
         site = code_addr + match.start()
@@ -130,7 +183,7 @@ def scan_x86_sites(
             add("seh", site, _u32(match.group(1)), handler)
         if len(found) > max_sites:
             break
-    for match in _MOV_JMP.finditer(code):
+    for match in windowed_matches(_MOV_JMP, code, _MOV_JMP_REACH, cancelled=cancelled):
         start = match.start()
         if match.group(2) is not None:
             target = (code_addr + start + 10 + _s32(match.group(2))) & 0xFFFFFFFF
@@ -146,17 +199,29 @@ def scan_x86_sites(
     return sorted(found.values(), key=lambda site: (site.site, site.kind, site.table))[:max_sites]
 
 
-def immediate_sites(code: bytes, code_addr: int, wanted: Iterable[int] | None = None) -> dict[int, list[int]]:
+def immediate_sites(
+    code: bytes,
+    code_addr: int,
+    wanted: Iterable[int] | None = None,
+    *,
+    accept: Callable[[int], bool] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> dict[int, list[int]]:
     """Addresses of ``push imm32``/``mov eax, imm32`` instructions, keyed by immediate.
 
-    With ``wanted``, only those immediates are collected.
+    With ``wanted``, only those immediates are collected; ``accept(value)``
+    selects them without building a set (with both, a value must pass both).
+    The code is searched in windows; ``cancelled()`` ends the scan early.
     """
     keep = None if wanted is None else set(wanted)
     sites: dict[int, list[int]] = {}
-    for match in _IMMEDIATE.finditer(code):
+    for match in windowed_matches(_IMMEDIATE, code, _IMMEDIATE_REACH, cancelled=cancelled):
         value = _u32(match.group(1))
-        if keep is None or value in keep:
-            sites.setdefault(value, []).append(code_addr + match.start())
+        if keep is not None and value not in keep:
+            continue
+        if accept is not None and not accept(value):
+            continue
+        sites.setdefault(value, []).append(code_addr + match.start())
     return sites
 
 
@@ -329,6 +394,89 @@ def branch_target_arm64(code: bytes, address: int) -> tuple[str, int] | None:
 # ------------------------------------------------------------------ regions
 
 
+def _cut(name: str) -> str:
+    """``name``, cut to :data:`~.models.MAX_TYPE_NAME` characters (ending in ``...``) when it is longer."""
+    return name if len(name) <= MAX_TYPE_NAME else name[: MAX_TYPE_NAME - 3] + "..."
+
+
+def _bounded_name(name: str | None) -> str | None:
+    return None if name is None else _cut(name)
+
+
+def _spec_names(values: Sequence[int], name_of: Callable[[int], str | None]) -> tuple[str, ...]:
+    """The types of an exception specification, at most :data:`~.models.MAX_DETAIL_ITEMS` entries.
+
+    A longer specification keeps its first entries and ends with ``... N more``.
+    """
+
+    def named(value: int) -> str:
+        return _cut(name_of(value) or f"{value:#x}")
+
+    if len(values) <= MAX_DETAIL_ITEMS:
+        return tuple(named(value) for value in values)
+    keep = MAX_DETAIL_ITEMS - 1
+    return tuple(named(value) for value in values[:keep]) + (f"... {len(values) - keep} more",)
+
+
+class _RunGroups:
+    """State runs grouped by state once, so the runs of any set of states are found without a full scan."""
+
+    def __init__(self, runs: Iterable[tuple[int, int, int]]) -> None:
+        self.by_state: dict[int, list[tuple[int, int, int]]] = {}
+        for run in runs:
+            self.by_state.setdefault(run[2], []).append(run)
+        self.states = sorted(self.by_state)
+        self.prefix = [0]
+        for state in self.states:
+            self.prefix.append(self.prefix[-1] + len(self.by_state[state]))
+
+    def span(self, low: int, high: int) -> tuple[int, int]:
+        """``(lo, hi)``: ``states[lo:hi]`` are the states in ``[low, high]``."""
+        lo = bisect.bisect_left(self.states, low)
+        return lo, max(lo, bisect.bisect_right(self.states, high))
+
+    def span_count(self, span: tuple[int, int]) -> int:
+        return self.prefix[span[1]] - self.prefix[span[0]]
+
+    def count(self, states: Iterable[int]) -> int:
+        return sum(len(self.by_state[state]) for state in states)
+
+    def runs_of(self, states: Iterable[int]) -> list[tuple[int, int, int]]:
+        return [run for state in states for run in self.by_state[state]]
+
+
+def _ranges(groups: _RunGroups, states: Iterable[int]) -> list[tuple[int, int]]:
+    """:func:`.flow.chain_runs` over the runs of ``states`` only."""
+    selected = groups.runs_of(states)
+    return chain_runs(selected, lambda _state: True) if selected else []
+
+
+def _check_work(total: int, what: str) -> None:
+    if total > MAX_FUNCINFO_RANGES:
+        raise ParseError(f"{what} cover more than {MAX_FUNCINFO_RANGES} state runs")
+
+
+def _covering_states(
+    groups: _RunGroups, count: int, chain: Callable[[int], set[int]], what: str
+) -> dict[int, list[int]]:
+    """For each table entry ``s``, the run states ``c`` (``0 <= c < count``) whose ``chain(c)`` holds ``s``.
+
+    Chains are built only for the states the runs use, and their total length is capped.
+    """
+    covering: dict[int, list[int]] = {}
+    work = 0
+    for state in groups.states:
+        if not 0 <= state < count:
+            continue
+        members = chain(state)
+        work += len(members)
+        if work > MAX_FUNCINFO_RANGES:
+            raise ParseError(f"{what} hold more than {MAX_FUNCINFO_RANGES} entries in total")
+        for member in members:
+            covering.setdefault(member, []).append(state)
+    return covering
+
+
 def regions_from_c_scope_table(
     records: Sequence[CScopeRecord], image_base: int, function_addr: int | None = None, source: str = "x64-seh"
 ) -> list[TryRegion]:
@@ -372,9 +520,15 @@ def regions_from_scope_entries(
     work.  Without them - or for a level the code never enters - the level is
     attributed to the whole function and flagged ``approximate``;
     ``unattributed`` tables get the empty range of the instruction using them.
+    Raises :class:`ParseError` when the levels would cover more than
+    :data:`MAX_FUNCINFO_RANGES` runs in total.
     """
     owner = function_start if function_addr is None else function_addr
-    chains = [_scope_chain(entries, level) for level in range(len(entries))]
+    groups = _RunGroups(runs or [])
+    covering: dict[int, list[int]] = {}
+    if runs and not unattributed:
+        covering = _covering_states(groups, len(entries), lambda state: _scope_chain(entries, state), "x86 scope chains")
+        _check_work(sum(groups.count(covering.get(level, ())) for level in range(len(entries))), "x86 try levels")
     regions = []
     for level, entry in enumerate(entries):
         if entry.is_finally:
@@ -386,11 +540,7 @@ def regions_from_scope_entries(
             regions.append(TryRegion(function_start, function_start, [handler], source, None, level,
                                      flags=("unattributed",), enclosing=enclosing))  # fmt: skip
             continue
-        ranges = (
-            chain_runs(runs, lambda state, level=level: 0 <= state < len(chains) and level in chains[state])
-            if runs
-            else []
-        )
+        ranges = _ranges(groups, covering.get(level, ())) if runs else []
         if not ranges:
             regions.append(TryRegion(function_start, function_end, [handler], source, owner, level, flags=("approximate",),
                                      enclosing=enclosing))  # fmt: skip
@@ -438,7 +588,7 @@ def try_block_handlers(
         if item.is_catch_all:
             handlers.append(Handler(address, "catch_all", **details))  # type: ignore[arg-type]
         else:
-            name = catch_declarator(type_namer(item.type_rtti_name), item.adjectives)
+            name = _bounded_name(catch_declarator(type_namer(item.type_rtti_name), item.adjectives))
             handlers.append(Handler(address, "catch", name, **details))  # type: ignore[arg-type]
     return handlers
 
@@ -476,15 +626,22 @@ def regions_from_funcinfo(
     either, each try block is attributed to ``function_range`` and flagged
     ``approximate``.  ``state`` is the block's ``try_low``.  Handler and type
     addresses are RVAs on x64, so ``image_base`` is added; pass 0 for x86
-    virtual addresses.
+    virtual addresses.  Raises :class:`ParseError` when the try blocks would
+    cover more than :data:`MAX_FUNCINFO_RANGES` runs in total.
     """
     source = "msvc-fh4" if info.version == 4 else "msvc-fh3"
     flags = _funcinfo_flags(info)
     regions: list[TryRegion] = []
     runs = _funcinfo_runs(info, chunk_end, state_runs, image_base)
-    for block in info.try_blocks:
+    groups = _RunGroups(runs)
+    spans = [groups.span(block.try_low, block.try_high) for block in info.try_blocks]
+    total = 0
+    for span in spans:  # count first: nothing is built for a table that covers too much
+        total += groups.span_count(span)
+        _check_work(total, "FuncInfo try blocks")
+    for block, (lo, hi) in zip(info.try_blocks, spans):
         handlers = try_block_handlers(block, image_base, type_namer)
-        ranges = chain_runs(runs, block.covers) if runs else []
+        ranges = _ranges(groups, groups.states[lo:hi]) if runs else []
         if ranges:
             for start, end in ranges:
                 regions.append(TryRegion(start, end, list(handlers), source, function_addr, block.try_low, flags=flags))
@@ -519,22 +676,25 @@ def regions_from_unwind_map(
     The action of state ``s`` runs when an exception unwinds through code in
     state ``s`` or in any state whose unwind chain passes through ``s``.  For
     FuncInfo4 ``DtorWithObj``/``DtorWithPtrToObj`` entries the handler is the
-    destructor and ``object_offset`` the object's frame offset.
+    destructor and ``object_offset`` the object's frame offset.  Raises
+    :class:`ParseError` when the unwind chains or the code they cover exceed
+    :data:`MAX_FUNCINFO_RANGES` entries in total.
     """
     source = "msvc-fh4" if info.version == 4 else "msvc-fh3"
     flags = _funcinfo_flags(info)
     runs = _funcinfo_runs(info, chunk_end, state_runs, image_base)
-    chains = [_unwind_chain(info, state) for state in range(len(info.unwind_map))]
+    groups = _RunGroups(runs)
+    covering: dict[int, list[int]] = {}
+    if runs:
+        covering = _covering_states(groups, len(info.unwind_map), lambda state: _unwind_chain(info, state), "unwind chains")
+        acting = [state for state, entry in enumerate(info.unwind_map) if entry.action and entry.kind != UW4_NO_UW]
+        _check_work(sum(groups.count(covering.get(state, ())) for state in acting), "unwind actions")
     regions: list[TryRegion] = []
     for state, entry in enumerate(info.unwind_map):
         if not entry.action or entry.kind == UW4_NO_UW:
             continue
         handler = Handler(image_base + entry.action, "cleanup", object_offset=entry.object_offset)
-        ranges = (
-            chain_runs(runs, lambda current, state=state: 0 <= current < len(chains) and state in chains[current])
-            if runs
-            else []
-        )
+        ranges = _ranges(groups, covering.get(state, ())) if runs else []
         if ranges:
             for start, end in ranges:
                 regions.append(TryRegion(start, end, [handler], source, function_addr, state, flags=flags))
@@ -556,6 +716,7 @@ def regions_from_lsda(
     source: str = "dwarf-lsda",
     personality: str | None = None,
     catch_blocks: Mapping[int, int] | None = None,
+    truncated: Callable[[], None] | None = None,
 ) -> list[TryRegion]:
     """One region per call site that has a landing pad and (unless ``include_cleanups``) a catch.
 
@@ -563,20 +724,24 @@ def regions_from_lsda(
     selector picks a catch clause, unless ``catch_blocks`` maps the clause's
     type filter to the catch block found behind the pad (the pad is then kept
     in ``landing_pad``).  ``type_name(value, indirect)`` names a type-table
-    entry; ``state`` is the call-site index.
+    entry; ``state`` is the call-site index.  Names longer than a region can
+    hold are cut, and so are long exception specifications; a call site whose
+    end lies past the address space is skipped.  ``truncated()`` is called
+    when more than ``max_handlers`` handlers stop the decoding.
     """
     regions: list[TryRegion] = []
     budget = max_handlers
     blocks = catch_blocks or {}
+    personality = _bounded_name(personality)
 
     def name_of(value: int | None) -> str | None:
         if type_name is None or value is None:
             return None
-        return type_name(value, lsda.ttype_indirect)
+        return _bounded_name(type_name(value, lsda.ttype_indirect))
 
     for index, site in enumerate(lsda.call_sites):
         pad = site.landing_pad_addr
-        if pad is None or site.length == 0:
+        if pad is None or site.length == 0 or site.end_addr > _MAX_ADDRESS:
             continue
         handlers: list[Handler] = []
         actions = lsda.actions_for(site)
@@ -592,7 +757,7 @@ def regions_from_lsda(
                 else:
                     handlers.append(Handler(target, "catch", name_of(value), landing_pad=landing))
             elif action.type_filter < 0:
-                allowed = tuple(name_of(value) or f"{value:#x}" for value in lsda.spec_types(action.type_filter))
+                allowed = _spec_names(lsda.spec_types(action.type_filter), name_of)
                 handlers.append(Handler(pad, "exception_spec", spec_types=allowed))
             elif include_cleanups:
                 handlers.append(Handler(pad, "cleanup"))
@@ -600,6 +765,8 @@ def regions_from_lsda(
             continue
         budget -= len(handlers)
         if budget < 0:
+            if truncated is not None:
+                truncated()
             break
         regions.append(TryRegion(site.start_addr, site.end_addr, handlers, source, function_addr, index, personality))
     return regions

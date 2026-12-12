@@ -8,6 +8,13 @@ compressed `__CxxFrameHandler4` format), MinGW's GCC tables in PE files, DWARF
 `.eh_frame` data with GCC/Itanium LSDAs, Mach-O compact unwind information and
 32-bit ARM EHABI tables.
 
+## Installation
+
+Install it from the Extension Manager (**Plugins > Manage Extensions**) once it
+is listed there, or clone this repository into the Binary Ninja user plugin
+folder (**Plugins > Open Plugin Folder...**) and restart Binary Ninja. It needs
+Binary Ninja build 10601 or newer with Python 3 and no other packages.
+
 ## Quick start
 
 1. Open a binary and let the initial analysis finish (x86 ranges and DWARF catch
@@ -132,6 +139,9 @@ Every Parse Here report prints virtual addresses (with the RVA where useful), so
 any value can be pasted into Go To. The handler routine is identified the same
 way Recover identifies it: by name, by what it calls or by the tables of the
 `.pdata` entries that use it (the report says which, for stripped binaries).
+Parse Here, Show Exception Metadata for This Function and Remove Annotations
+run in the background like Recover; Remove Annotations is unavailable while a
+recovery runs on the view, and Recover while a removal runs.
 
 ## Reading the report
 
@@ -156,16 +166,18 @@ The report shows up to 2000 regions; Export Regions saves all of them.
 
 ## Settings
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `exception_flow.defineFunctions` | on | create and name the funclet functions described above |
-| `exception_flow.addComments` | on | add the `[exception-flow]` comments |
-| `exception_flow.addTags` | on | add the EH Try / EH Handler / EH Filter tags |
-| `exception_flow.linkHandlers` | on | make unreachable handler code a named function and add code references to handlers |
-| `exception_flow.includeCleanups` | off | also report DWARF call sites whose landing pad only runs destructors and MSVC unwind actions |
-| `exception_flow.analyseCode` | on | follow x86 try-level/state stores and DWARF selector tests |
-| `exception_flow.showReport` | on | open the report when recovery finishes |
-| `exception_flow.maxImageMegabytes` | 256 | PE images larger than this are not loaded (recovery, Parse Here and the per-function commands) |
+The settings are under **Settings > Exception Flow**.
+
+| Setting | Title | Default | Meaning |
+|---|---|---|---|
+| `exception_flow.defineFunctions` | Create Funclet Functions | on | create and name the funclet functions described above |
+| `exception_flow.addComments` | Annotate With Comments | on | add the `[exception-flow]` comments |
+| `exception_flow.addTags` | Add Tags | on | add the EH Try / EH Handler / EH Filter tags |
+| `exception_flow.linkHandlers` | Make Handlers Reachable | on | make unreachable handler code a named function and add code references to handlers |
+| `exception_flow.includeCleanups` | Include Cleanups | off | also report DWARF call sites whose landing pad only runs destructors and MSVC unwind actions |
+| `exception_flow.analyseCode` | Analyse Code for Ranges and Catch Blocks | on | follow x86 try-level/state stores and DWARF selector tests |
+| `exception_flow.showReport` | Show Report After Recovery | on | open the report when recovery finishes |
+| `exception_flow.maxImageMegabytes` | Maximum Image Size (MiB) | 256 | PE images, and the DWARF (`.eh_frame`, `.eh_frame_hdr`), Mach-O `__unwind_info` and `.ARM.exidx` sections, larger than this are not loaded (recovery, Parse Here and the per-function commands) |
 
 ## Limitations
 
@@ -189,33 +201,110 @@ The report shows up to 2000 regions; Export Regions saves all of them.
 * Not supported: ARM64EC/ARM64X hybrid images (their x64 code is not
   distinguished), 32-bit ARM PE (`ARMNT`) unwind data, `.debug_frame`, SjLj
   exception tables and .NET metadata.
+* Hostile or damaged tables are bounded rather than followed to the end: see
+  the limits listed under Development. When a limit cuts the work, the report
+  says so in its notes and statistics.
 
-## How it is tested
+## Prior art
+
+Exception Flow is a modest, independent helper that brings part of this
+information into Binary Ninja. The formats were designed and documented by
+others, and established tools have decoded them for many years. With sincere
+thanks to their authors:
+
+* [IDA Pro](https://hex-rays.com/ida-pro) by Hex-Rays (proprietary)
+  recognises MSVC C++ and SEH exception-handling data and marks try blocks and
+  their handlers; since IDA 9.0 its decompiler also shows MSVC x64 C++
+  exception handling as `try`/`catch`.
+* [Ghidra](https://github.com/NationalSecurityAgency/ghidra) by the NSA
+  (Apache-2.0) has analyzers for GCC `.eh_frame`/LSDA exception handlers and
+  for MSVC exception-handling data.
+* [llvm-readobj](https://llvm.org/docs/CommandGuide/llvm-readobj.html)
+  (`--unwind`) and [llvm-dwarfdump](https://llvm.org/docs/CommandGuide/llvm-dwarfdump.html)
+  (`--eh-frame`) from the LLVM Project (Apache-2.0 with LLVM exceptions) print
+  Windows unwind data and `.eh_frame` records. The version 2 unwind `EPILOG`
+  codes are read as the LLVM Project describes them.
+* [angr](https://github.com/angr/angr) (BSD-2-Clause) parses the 32-bit MSVC
+  `FuncInfo` and EH4 scope-table structures.
+* [dumpbin /UNWINDINFO](https://learn.microsoft.com/en-us/cpp/build/reference/unwindinfo)
+  from Microsoft (part of Visual Studio, proprietary) prints x64 unwind data;
+  the tests compare against its output for the suite's own test program.
+
+The formats are described in public documentation: Microsoft's
+[x64](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64) and
+[ARM64](https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling)
+exception-handling pages, its PE Format specification and the C++ Team Blog
+article [Making C++ Exception Handling Smaller On x64](https://devblogs.microsoft.com/cppblog/making-cpp-exception-handling-smaller-x64/)
+(`FuncInfo4`); Igor Skochinsky's "Reversing Microsoft Visual C++" articles
+(the 32-bit SEH and C++ tables); the [Itanium C++ ABI](https://itanium-cxx-abi.github.io/cxx-abi/);
+the Linux Standard Base "Exception Frames" chapter; Arm's
+[Exception Handling ABI for the Arm Architecture](https://github.com/ARM-software/abi-aa);
+and Apple's compact unwind header as published in the LLVM Project's
+libunwind. Some layouts have no formal specification (the `FuncInfo4` tables
+beyond their header, the GCC LSDA tables and MSVC decorated names); for those
+the decoding follows their publicly available descriptions, and the MSVC
+tables were also checked against the compiler's own output for the suite's
+test program.
+
+No code from these projects is used; this implementation follows the public
+Microsoft x64/ARM64 exception-handling documentation, the Itanium C++ ABI, the
+LSB `.eh_frame` specification and the ARM EHABI. Exception Flow is not
+affiliated with or endorsed by Hex-Rays, the NSA, the LLVM Project, the angr
+project, Microsoft, Arm or Apple, and it is meant only as a small complement
+to these tools inside Binary Ninja.
+
+## Development
 
 The parsers live in `exception_flow/core` and use only the Python standard
 library; Binary Ninja is touched only by `bn_adapter.py` and `plugin.py`. The
 test suite runs without Binary Ninja against a fake API and includes:
 
-* known-answer vectors copied from executables built with MSVC 14.51 (x64 with
-  FH4, x64 with FH3, x86), checked against the compiler's `/FAs` table listings
-  and `dumpbin /unwindinfo`, including version 2 epilog codes and chained unwind
-  info from the C runtime; the FH4 builder reproduces MSVC's bytes exactly; the
-  same images are recovered with every symbol removed;
-* hand-built fixtures for every structure, error path and limit, including ARM64
-  `.xdata`, Mach-O `__unwind_info`, ARM EHABI tables, `.eh_frame_hdr`, PE data
-  directories, SafeSEH tables and ELF program headers;
+* known-answer vectors from a small test program written for this suite and
+  compiled with MSVC 14.51 (x64 with FH4, x64 with FH3, x86): only the
+  exception tables, unwind data and a few instructions of its own functions
+  are kept (no runtime-library bytes), checked against the compiler's `/FAs`
+  table listings and `dumpbin /unwindinfo`; the FH4 builder reproduces the
+  compiler's bytes exactly; the same images are recovered with every symbol
+  removed;
+* hand-built fixtures for every structure, error path and limit, including
+  hand-encoded x64 unwind info (every unwind operation, version 2 epilog codes
+  and chained unwind info), ARM64 `.xdata`, Mach-O `__unwind_info`, ARM EHABI
+  tables, `.eh_frame_hdr`, PE data directories, SafeSEH tables and ELF program
+  headers;
 * round trips (parse, build, parse) for every format;
 * at least 2000 seeded (`random.Random(42)`) fuzz inputs per parser, checking that
   nothing but the parser's own `ParseError` is raised and that results are
   deterministic.
 
-All reads go through a bounds-checked reader, and counts, sizes, chain depths and
-the total number of decoded records are capped. The plugin makes no network
+All reads go through a bounds-checked reader, and the work is capped: the
+records of each table, chain depths and the records decoded for one table; the
+state runs the try blocks and unwind or scope chains of one MSVC table cover,
+the action records the call sites of one LSDA reference and the
+exception-specification entries it holds; demangled names (4096 characters);
+the regions one run collects (500,000; the rest are dropped with a note); and
+the size of the PE image and of the DWARF, Mach-O and EHABI sections that are
+read (Maximum Image Size). Code is scanned in 1 MiB windows, and a running
+recovery checks for cancellation between tables. The plugin makes no network
 connections, starts no processes and evaluates no data as code.
 
-Run the tests with `python -m pytest` from the repository root (Python 3.10 or
-newer).
+Run the tests as CI does, from the repository root (Python 3.10 or newer):
+
+```
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
+```
+
+`tests/test_api_conformance.py` compares the fake Binary Ninja API the tests
+use with the Python sources of a local Binary Ninja installation; it is skipped
+when none is found (set `BN_PYTHON_API` to the directory that contains
+`binaryninja/` to choose one).
 
 ## License
 
-MIT, Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+Exception Flow bundles no third-party code or data. Its tests use only inputs
+written for this project: hand-encoded structures, inputs the tests build
+themselves, and the compiled exception tables of the suite's own test program.
+[tests/PROVENANCE.md](tests/PROVENANCE.md) records where each comes from.
+
+MIT, see [LICENSE](LICENSE).

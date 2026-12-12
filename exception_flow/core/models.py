@@ -1,9 +1,9 @@
 """Format-independent results: protected regions and their handlers.
 
 These are what the plugin stores in the view's metadata, so
-:meth:`TryRegion.from_dict` validates its (untrusted) input thoroughly.  The
-dictionaries written by version 1.0 of the plugin (without the optional detail
-fields) are still accepted.
+:meth:`TryRegion.from_dict` validates its (untrusted) input thoroughly.
+Dictionaries without the optional detail fields (the original metadata layout)
+are still accepted.
 """
 
 from __future__ import annotations

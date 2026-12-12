@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+import time
 
 import pytest
 
@@ -46,8 +47,9 @@ from exception_flow.core.eh_frame import (
 from exception_flow.core.errors import ParseError
 from exception_flow.core.reader import ByteReader, encode_sleb128, encode_uleb128
 
-# The CIE GCC emits for every x86-64 function (readelf: "zR", code 1, data -8, RA r16,
-# augmentation data 1b, DW_CFA_def_cfa r7 ofs 8, DW_CFA_offset r16 at cfa-8, two nops).
+# A CIE hand-encoded from the LSB layout, in the shape GCC uses for x86-64 code: "zR", code
+# alignment 1, data alignment -8, RA r16, augmentation data 1b (pcrel|sdata4), DW_CFA_def_cfa
+# r7 ofs 8, DW_CFA_offset r16 at cfa-8, two DW_CFA_nop.
 GCC_CIE = bytes.fromhex("1400000000000000017a5200017810011b0c070890010000")
 
 SECTION = 0x2000
@@ -548,3 +550,97 @@ def test_lsda_builder_checks():
 def test_lsda_model_helpers():
     lsda = LSDA(0, 0, 0xFF, 0xFF, 1, [CallSite(0, 1, 2, 9)], [], [])
     assert lsda.actions_for(lsda.call_sites[0]) == [] and not lsda.ttype_indirect
+
+
+# ------------------------------------------------------ LSDA work limits
+
+
+def _old_actions_for(lsda: LSDA, call_site: CallSite) -> list[ActionRecord]:
+    """The original per-call lookup (a fresh table every time)."""
+    by_offset = {record.offset: record for record in lsda.action_table}
+    chain: list[ActionRecord] = []
+    seen: set[int] = set()
+    current = call_site.action_idx - 1 if call_site.action_idx else None
+    while current is not None and current not in seen and len(chain) < ehf.MAX_ACTION_CHAIN:
+        record = by_offset.get(current)
+        if record is None:
+            break
+        seen.add(current)
+        chain.append(record)
+        current = record.next
+    return chain
+
+
+def _old_spec_types(lsda: LSDA, type_filter: int) -> list[int]:
+    for value, types_ in lsda.spec_values:
+        if value == type_filter:
+            return types_
+    return []
+
+
+def test_memoised_lookups_give_the_original_answers():
+    data, _ = _lsda()
+    parsed = parse_lsda(data, 0x40, EncodingContext(data_addr=0x3000, func_base=0x1130))
+    looped = parse_lsda(_lsda_with(b"\x01\x7f", ttype_entries=struct.pack("<I", 7)), 0, EncodingContext())
+    built = LSDA(0, 0, 0xFF, 0x9B, 1, [CallSite(0, 1, 2, 1), CallSite(1, 1, 2, 3), CallSite(2, 1, 2, 9), CallSite(3, 1, 2, 0)],
+                 [ActionRecord(0, 1, 1, 2), ActionRecord(2, -1, 0), ActionRecord(4, 2, -5, 0)], [0x10, 0x20],
+                 spec_values=[(-1, [0x10]), (-1, [0x20]), (-2, [])])  # fmt: skip
+    for lsda in (parsed, looped, built):
+        for site in lsda.call_sites + lsda.call_sites:  # asked twice: the memo answers the second time
+            assert lsda.actions_for(site) == _old_actions_for(lsda, site)
+        for type_filter in (-3, -2, -1, 0, 1):
+            assert lsda.spec_types(type_filter) == _old_spec_types(lsda, type_filter)
+    assert built.spec_types(-1) == [0x10]  # the first specification with a filter wins, as before
+    chain = parsed.actions_for(parsed.call_sites[1])
+    chain.clear()  # callers get their own list
+    assert parsed.actions_for(parsed.call_sites[1]) == _old_actions_for(parsed, parsed.call_sites[1])
+
+
+def _shared_chain_lsda(call_sites: int, chain: int) -> bytes:
+    """``call_sites`` cleanup call sites that all start the same ``chain``-record action chain."""
+    table = b"\x00\x01\x01\x01" * call_sites  # start 0, length 1, landing pad 1, action record 0
+    actions = b"\x00\x01" * (chain - 1) + b"\x00\x00"  # each cleanup record links to the next
+    return b"\xff\xff\x01" + encode_uleb128(len(table)) + table + actions
+
+
+def test_lsda_call_sites_sharing_a_long_chain_are_refused_quickly():
+    started = time.monotonic()
+    with pytest.raises(ParseError, match=r"call sites reference more than 1048576 action records in total"):
+        parse_lsda(_shared_chain_lsda(0x40000, 0x400), 0, EncodingContext())
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    fits = parse_lsda(_shared_chain_lsda(0x100, 0x400), 0, EncodingContext())  # 0x40000 references: within the limit
+    assert len(fits.call_sites) == 0x100 and len(fits.actions_for(fits.call_sites[-1])) == 0x400
+
+
+def test_lsda_specifications_are_capped_in_total():
+    # 0x10000 distinct negative filters, each reading a run of up to 0x3FF entries from one stretch of data.
+    actions = bytearray()
+    starts = []
+    for index in range(1, 0x10001):
+        starts.append(len(actions))
+        actions += encode_sleb128(-index) + b"\x00"
+    table = b"".join(b"\x00\x01\x01" + encode_uleb128(start + 1) for start in starts)
+    tail = b"\x01" + encode_uleb128(len(table)) + table + bytes(actions)
+    type_entries = struct.pack("<I", 0)
+    spec = (b"\x01" * 0x3FF + b"\x00") * 0x41
+    data = b"\xff\x03" + encode_uleb128(len(tail) + len(type_entries)) + tail + type_entries + spec
+    started = time.monotonic()
+    with pytest.raises(ParseError, match="exception specifications hold more than 65536 entries in total"):
+        parse_lsda(data, 0, EncodingContext())
+    assert time.monotonic() - started < 30
+
+
+def test_large_legitimate_lsda_is_decoded():
+    from exception_flow.core.recover import regions_from_lsda
+
+    sites = 20000
+    table = b"\x00\x01\x01\x01" * sites  # every call site: catch filter 1, then filter 2
+    actions = b"\x01\x01" + b"\x02\x00"
+    body = b"\x01" + encode_uleb128(len(table)) + table + actions + struct.pack("<II", 0, 0x6000)  # entries 2, 1
+    data = b"\xff\x03" + encode_uleb128(len(body)) + body
+    started = time.monotonic()
+    lsda = parse_lsda(data, 0, EncodingContext(func_base=0x1000))
+    regions = regions_from_lsda(lsda, function_addr=0x1000)
+    assert time.monotonic() - started < 30
+    assert len(regions) == sites and lsda.type_table == [0x6000, 0]
+    assert [h.kind for h in regions[-1].handlers] == ["catch", "catch_all"]

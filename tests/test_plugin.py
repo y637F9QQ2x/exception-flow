@@ -11,7 +11,7 @@ import binaryninja as bn
 import pytest
 
 import ef_views
-from ef_vectors import FH4_KAT_CXX, FH4_KAT_SEH, IMAGE_BASE_X64
+from ef_vectors import FH4_KAT_CXX, FH4_KAT_SEH, IMAGE_BASE_X64, X86_KAT_SEH
 from exception_flow import bn_adapter as adapter
 from exception_flow import plugin
 
@@ -526,3 +526,117 @@ def test_parse_here_unwind_in_leaf_code_says_so(commands):
     assert bn.reports == [] and bn.log.find(
         "warn", "no valid x64 UNWIND_INFO at 0x140001000: no .pdata entry covers the code at 0x140001000: it is a leaf function"
     )
+
+
+# --------------------------------------------- background work for every heavy command
+
+
+def test_decoding_and_removal_run_as_cancellable_tasks(commands):
+    view = ef_views.pe_x64_fh4()
+    parse = commands[parse_command("x64 UNWIND_INFO")]["action"](view, B + 0x22060)
+    metadata = commands[METADATA]["action"](view, view.get_function_at(B + FH4_KAT_CXX))
+    commands[RECOVER]["action"](view)
+    bn.set_ui_enabled(False)
+    assert commands[REMOVE]["action"](view)["comments"] == 9
+    started = bn.BackgroundTaskThread.started
+    assert [type(task).__name__ for task in started] == ["_ReportTask", "_ReportTask", "RecoverTask", "_RemoveTask"]
+    assert all(task.can_cancel and task.finished for task in started)
+    assert started[:2] == [parse, metadata] and parse.heading == "UNWIND_INFO at 0x140022060"
+    assert metadata.heading == "Exception metadata of kat_cxx @ 0x140001150"
+    assert bn.log.find("info", "removed comments at 9 address(es)")
+
+
+def test_decoding_errors_are_reported_from_the_task(commands):
+    view = ef_views.elf_x64()
+    task = commands[parse_command("DWARF LSDA")]["action"](view, ef_views.BAD_LSDA)
+    assert isinstance(task, plugin._ReportTask) and task.finished and task.heading is None and bn.reports == []
+    assert bn.message_boxes[-1]["icon"] == bn.MessageBoxIcon.ErrorIcon
+    assert bn.log.find("warn", "no valid DWARF LSDA at 0x402180: the call-site encoding cannot be omit (at 0x402180)")
+    small = ef_views.pe_x64_fh4()
+    bn.Settings().set_integer(plugin.SETTING_MAX_IMAGE_MB, 1)
+    small._segments.append(bn.FakeSegment(B + 0x200000, 0x1000))
+    task = commands[METADATA]["action"](small, small.get_function_at(B + FH4_KAT_CXX))
+    assert task.finished and task.heading is None
+    assert bn.log.find("error", "could not read the exception metadata of kat_cxx: the image is 2 MiB")
+
+
+def test_cancelled_metadata_command_shows_nothing(commands):
+    view = ef_views.pe_x86()
+    bn.BackgroundTaskThread.cancel_after_updates = 1  # the first code-segment progress update cancels
+    task = commands[METADATA]["action"](view, view.get_function_at(X86_KAT_SEH))
+    assert task.cancelled and task.heading is None and bn.reports == []
+    assert bn.log.find("warn", "decoding cancelled")
+    bn.BackgroundTaskThread.cancel_after_updates = None
+    commands[METADATA]["action"](view, view.get_function_at(X86_KAT_SEH))
+    assert "eh4 table 0x41b098 used at 0x4011ff" in bn.reports[-1]["contents"]
+
+
+def test_removal_waits_for_a_running_recovery(commands, monkeypatch):
+    view = ef_views.pe_x64_fh4()
+    commands[RECOVER]["action"](view)
+    key = plugin._view_key(view)
+    plugin._RUNNING.add(key)  # a recovery holds the view
+    real_removal = adapter.remove_annotations
+
+    def must_not_run(*args, **kwargs):
+        raise AssertionError("annotations were removed during a recovery")
+
+    monkeypatch.setattr(adapter, "remove_annotations", must_not_run)
+    assert commands[REMOVE]["is_valid"](view) is False
+    assert commands[REMOVE]["action"](view) is None and bn.message_boxes == []
+    assert bn.log.find("warn", "a recovery or removal is running for this view; wait for it to finish")
+    assert plugin._RUNNING == {key}  # the recovery keeps its slot
+    plugin._RUNNING.clear()
+    seen = {}
+
+    def remove_while_checking(bv, **kwargs):
+        seen["recover"], seen["remove"] = commands[RECOVER]["is_valid"](view), commands[REMOVE]["is_valid"](view)
+        return real_removal(bv, **kwargs)
+
+    monkeypatch.setattr(adapter, "remove_annotations", remove_while_checking)
+    bn.set_ui_enabled(False)
+    assert commands[REMOVE]["action"](view)["comments"] == 9
+    assert seen == {"recover": False, "remove": False}  # neither runs while a removal holds the view
+    assert plugin._RUNNING == set() and commands[RECOVER]["is_valid"](view) is True
+
+
+def test_menu_checks_do_not_read_the_stored_regions(commands):
+    view = ef_views.pe_x64_fh4()
+    asked: list[str] = []
+
+    class Recording(bn.FakeBinaryView):
+        def query_metadata(self, key):
+            asked.append(key)
+            return super().query_metadata(key)
+
+    view.__class__ = Recording
+    assert plugin._has_stored(view) is False and plugin._has_result(view) is False
+    commands[RECOVER]["action"](view)
+    asked.clear()
+    function = view.get_function_at(B + FH4_KAT_SEH)
+    assert commands[SHOW]["is_valid"](view) and commands[EXPORT]["is_valid"](view) and commands[REMOVE]["is_valid"](view)
+    assert commands[FUNCTION]["is_valid"](view, function)
+    assert asked and adapter.METADATA_REGIONS not in asked
+    legacy = ef_views.pe_x64_fh4()  # stored before the state and summary keys existed: the regions answer
+    legacy.store_metadata(adapter.METADATA_REGIONS, "[]")
+    assert plugin._has_stored(legacy) is True
+
+
+def test_newer_stored_state_is_refused_with_a_clear_message(commands):
+    view = ef_views.pe_x64_fh4()
+    commands[RECOVER]["action"](view)
+    view.store_metadata(adapter.METADATA_STATE, json.dumps({"version": 99}))
+    commands[SHOW]["action"](view)
+    assert bn.log.find("error", "the stored result is unreadable (stored by a newer version of Exception Flow; run Recover again)")
+
+
+def test_export_default_name_splits_windows_paths(commands):
+    view = ef_views.pe_x64_fh4()
+    commands[RECOVER]["action"](view)
+    for filename, default in (("C:\\work\\sample.exe", "sample.exception-flow.json"),
+                              ("/srv/build/app.bin", "app.exception-flow.json"),
+                              ("C:\\work\\", "regions.exception-flow.json")):  # fmt: skip
+        view.file.filename = filename
+        bn.queue_answers("get_save_filename_input", None)
+        assert commands[EXPORT]["action"](view) is None  # the dialog was cancelled
+        assert bn.save_prompts[-1]["default_name"] == default, filename

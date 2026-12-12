@@ -3,7 +3,8 @@
 ld64 converts the unwind information of every function whose frame fits a
 compact encoding into this section and drops its ``__eh_frame`` FDE, moving
 the personality routine into a personality array and the LSDA pointer into an
-LSDA index.  The layout follows ``<mach-o/compact_unwind_encoding.h>``:
+LSDA index.  The layout follows Apple's public ``<mach-o/compact_unwind_encoding.h>``
+header (also published in the LLVM Project's libunwind):
 
 * header: ``version`` (1), the common encodings array, the personality array
   and the first-level index (offsets are from the start of the section);

@@ -121,8 +121,9 @@ SETTINGS: tuple[tuple[str, dict[str, Any]], ...] = (
             "default": 256,
             "minValue": 1,
             "maxValue": 4096,
-            "description": "PE images larger than this are not loaded, both for recovery and for the Parse Here and "
-            "per-function commands that read the image.",
+            "description": "PE images larger than this are not loaded, and neither are DWARF (.eh_frame, "
+            ".eh_frame_hdr), Mach-O __unwind_info and ARM .ARM.exidx sections, both for recovery and for the Parse "
+            "Here and per-function commands.",
             "ignore": _SCOPES,
         },
     ),
@@ -372,6 +373,76 @@ class RecoverTask(bn.BackgroundTaskThread):
                 _RUNNING.discard(self.key)
 
 
+class _ReportTask(bn.BackgroundTaskThread):
+    """Decodes structures in the background (cancellable) and shows them as a report.
+
+    ``work(progress)`` returns ``(heading, lines)``; a :class:`ParseError` is
+    handed to ``failed``, which reports it as the command always has.
+    """
+
+    def __init__(
+        self,
+        bv: Any,
+        text: str,
+        work: Callable[[adapter.Progress], tuple[str, list[str]]],
+        failed: Callable[[ParseError], None],
+    ) -> None:
+        bn.BackgroundTaskThread.__init__(self, f"{TITLE}: {text}", True)
+        self.bv = bv
+        self.work = work
+        self.failed = failed
+        self.heading: str | None = None
+
+    def _set_progress(self, text: str) -> None:
+        self.progress = text
+
+    def run(self) -> None:
+        try:
+            progress = adapter.Progress(self._set_progress, lambda: bool(self.cancelled))
+            try:
+                heading, lines = self.work(progress)
+            except ParseError as exc:
+                self.failed(exc)
+                return
+            if self.cancelled:
+                bn.log_warn(f"{TITLE}: decoding cancelled")
+                return
+            _show(self.bv, heading, render_structure(heading, lines), "\n".join([heading] + lines))
+            self.heading = heading
+        except Exception:  # the thread wrapper calls finish() afterwards
+            _log_error(f"decoding failed:\n{traceback.format_exc()}")
+
+
+class _RemoveTask(bn.BackgroundTaskThread):
+    """Removes the annotations in the background, holding the view's slot so no Recover runs meanwhile."""
+
+    def __init__(self, bv: Any, key: ViewKey, delete_functions: bool, created: int) -> None:
+        bn.BackgroundTaskThread.__init__(self, f"{TITLE}: removing annotations...", True)
+        self.bv = bv
+        self.key = key
+        self.delete_functions = delete_functions
+        self.created = created
+        self.removed: dict[str, int] | None = None
+
+    def run(self) -> None:
+        try:
+            if self.cancelled:  # cancelled before it started; once started, the removal (one undo step) completes
+                bn.log_warn(f"{TITLE}: removal cancelled; nothing was changed")
+                return
+            removed = adapter.remove_annotations(self.bv, delete_functions=self.delete_functions)
+            self.removed = removed
+            kept = "" if self.delete_functions or not self.created else f"; kept the {self.created} created function(s)"
+            bn.log_info(
+                f"{TITLE}: removed comments at {removed['comments']} address(es), {removed['tags']} tag(s), "
+                f"{removed['code refs']} code reference(s) and {removed['functions']} function(s){kept}"
+            )
+        except Exception:  # the thread wrapper calls finish() afterwards
+            _log_error(f"removing the annotations failed:\n{traceback.format_exc()}")
+        finally:
+            with _RUNNING_LOCK:
+                _RUNNING.discard(self.key)
+
+
 # --------------------------------------------------------------- the commands
 
 
@@ -407,6 +478,13 @@ def _can_recover(bv: Any) -> bool:
     return not running and adapter.supported(bv)
 
 
+def _can_remove(bv: Any) -> bool:
+    key = _view_key(bv)
+    with _RUNNING_LOCK:
+        running = key in _RUNNING
+    return not running and _has_stored(bv)
+
+
 def _stored(bv: Any) -> adapter.Recovery | None:
     try:
         result = adapter.load_recovery(bv)
@@ -433,8 +511,8 @@ def _show_last(bv: Any) -> None:
 
 
 def _ask_export_path(bv: Any) -> str | None:
-    try:
-        filename = os.path.basename(str(bv.file.filename)) or "regions"
+    try:  # the last path segment, also for a Windows path on Linux or macOS
+        filename = str(bv.file.filename).replace("\\", "/").rsplit("/", 1)[-1] or "regions"
     except Exception:
         filename = "regions"
     default = os.path.splitext(filename)[0] + ".exception-flow.json"
@@ -480,38 +558,57 @@ def _export(bv: Any) -> str | None:
     return path
 
 
-def _remove_annotations(bv: Any) -> dict[str, int] | None:
-    created = adapter.created_function_count(bv)
-    delete_functions = False
-    if _ui_enabled():
-        if created:
-            answer = bn.show_message_box(
-                TITLE,
-                "Remove the comments, tags and code references that Exception Flow added?\n\n"
-                f"Exception Flow also created {created} function(s). Delete those as well?\n\n"
-                "Yes: remove everything.  No: keep the functions.  Cancel: change nothing.",
-                bn.MessageBoxButtonSet.YesNoCancelButtonSet,
-                bn.MessageBoxIcon.QuestionIcon,
-            )
-            if answer == bn.MessageBoxButtonResult.CancelButton:
-                return None
-            delete_functions = answer == bn.MessageBoxButtonResult.YesButton
-        else:
-            answer = bn.show_message_box(
-                TITLE,
-                "Remove the comments, tags and code references that Exception Flow added?",
-                bn.MessageBoxButtonSet.YesNoButtonSet,
-                bn.MessageBoxIcon.QuestionIcon,
-            )
-            if answer != bn.MessageBoxButtonResult.YesButton:
-                return None
-    removed = adapter.remove_annotations(bv, delete_functions=delete_functions)
-    kept = "" if delete_functions or not created else f"; kept the {created} created function(s)"
-    bn.log_info(
-        f"{TITLE}: removed comments at {removed['comments']} address(es), {removed['tags']} tag(s), "
-        f"{removed['code refs']} code reference(s) and {removed['functions']} function(s){kept}"
+def _ask_removal(bv: Any, created: int) -> bool | None:
+    """Whether to delete the created functions too; ``None`` when the user changes nothing."""
+    if not _ui_enabled():
+        return False
+    if created:
+        answer = bn.show_message_box(
+            TITLE,
+            "Remove the comments, tags and code references that Exception Flow added?\n\n"
+            f"Exception Flow also created {created} function(s). Delete those as well?\n\n"
+            "Yes: remove everything.  No: keep the functions.  Cancel: change nothing.",
+            bn.MessageBoxButtonSet.YesNoCancelButtonSet,
+            bn.MessageBoxIcon.QuestionIcon,
+        )
+        if answer == bn.MessageBoxButtonResult.CancelButton:
+            return None
+        return answer == bn.MessageBoxButtonResult.YesButton
+    answer = bn.show_message_box(
+        TITLE,
+        "Remove the comments, tags and code references that Exception Flow added?",
+        bn.MessageBoxButtonSet.YesNoButtonSet,
+        bn.MessageBoxIcon.QuestionIcon,
     )
-    return removed
+    return False if answer == bn.MessageBoxButtonResult.YesButton else None
+
+
+def _remove_annotations(bv: Any) -> dict[str, int] | None:
+    """Ask (here, on the UI thread), then remove in the background while holding the view's slot.
+
+    Returns the counts when the removal has already finished (the task can
+    run synchronously), otherwise ``None``.
+    """
+    key = _view_key(bv)
+    with _RUNNING_LOCK:
+        if key in _RUNNING:
+            bn.log_warn(f"{TITLE}: a recovery or removal is running for this view; wait for it to finish")
+            return None
+        _RUNNING.add(key)
+    try:
+        created = adapter.created_function_count(bv)
+        delete_functions = _ask_removal(bv, created)
+        if delete_functions is None:
+            with _RUNNING_LOCK:
+                _RUNNING.discard(key)
+            return None
+        task = _RemoveTask(bv, key, delete_functions, created)
+        task.start()  # the task releases the slot when it ends
+    except BaseException:
+        with _RUNNING_LOCK:
+            _RUNNING.discard(key)
+        raise
+    return task.removed
 
 
 def _function_handlers(bv: Any, function: Any) -> None:
@@ -535,34 +632,47 @@ def _function_handlers(bv: Any, function: Any) -> None:
     _show(bv, title, markdown, text)
 
 
-def _function_metadata(bv: Any, function: Any) -> None:
+def _function_metadata(bv: Any, function: Any) -> _ReportTask:
     name = getattr(function, "name", "") or f"sub_{int(function.start):x}"
-    try:
-        title, lines = adapter.describe_function(bv, function, _options(bv))
-    except ParseError as exc:
+    start = int(function.start)
+    options = _options(bv)
+
+    def work(progress: adapter.Progress) -> tuple[str, list[str]]:
+        title, lines = adapter.describe_function(bv, function, options, progress)
+        return f"{title} of {name} @ {start:#x}", lines
+
+    def failed(exc: ParseError) -> None:
         _log_error(f"could not read the exception metadata of {name}: {exc}")
-        return
-    heading = f"{title} of {name} @ {int(function.start):#x}"
-    _show(bv, heading, render_structure(heading, lines), "\n".join([heading] + lines))
+
+    task = _ReportTask(bv, f"decoding the exception metadata of {name}...", work, failed)
+    task.start()
+    return task
 
 
 def _has_stored(bv: Any) -> bool:
-    try:
-        bv.query_metadata(adapter.METADATA_REGIONS)
-    except KeyError:
-        return False
-    return True
+    """Whether a result is stored; the small keys are asked first (menus ask this on every build)."""
+    for key in (adapter.METADATA_STATE, adapter.METADATA_SUMMARY, adapter.METADATA_REGIONS):
+        try:
+            bv.query_metadata(key)
+        except KeyError:
+            continue
+        return True
+    return False
 
 
 def _has_result(bv: Any) -> bool:
     return _preview(bv) is not None or _has_stored(bv)
 
 
-def _parse_action(kind: str, label: str) -> Callable[[Any, int], None]:
-    def action(bv: Any, addr: int) -> None:
-        try:
-            title, lines = adapter.describe_at(bv, addr, kind, _options(bv))
-        except ParseError as exc:
+def _parse_action(kind: str, label: str) -> Callable[[Any, int], _ReportTask]:
+    def action(bv: Any, addr: int) -> _ReportTask:
+        options = _options(bv)
+
+        def work(progress: adapter.Progress) -> tuple[str, list[str]]:
+            title, lines = adapter.describe_at(bv, addr, kind, options)
+            return f"{title} at {addr:#x}", lines
+
+        def failed(exc: ParseError) -> None:
             if isinstance(exc, adapter.ImageTooLarge):
                 message = f"cannot decode the {label} at {addr:#x}: {exc}"
             else:
@@ -570,9 +680,10 @@ def _parse_action(kind: str, label: str) -> Callable[[Any, int], None]:
             bn.log_warn(f"{TITLE}: {message}")
             if _ui_enabled():
                 bn.show_message_box(TITLE, message, bn.MessageBoxButtonSet.OKButtonSet, bn.MessageBoxIcon.ErrorIcon)
-            return
-        heading = f"{title} at {addr:#x}"
-        _show(bv, heading, render_structure(heading, lines), "\n".join([heading] + lines))
+
+        task = _ReportTask(bv, f"decoding the {label} at {addr:#x}...", work, failed)
+        task.start()
+        return task
 
     action.__name__ = f"parse_{kind}"
     return action
@@ -642,7 +753,7 @@ def register() -> bool:
         MENU + "Remove Annotations...",
         "Remove the comments, tags and code references added by Exception Flow (optionally its functions)",
         _guarded(_remove_annotations),
-        _guarded_valid(_has_stored),
+        _guarded_valid(_can_remove),
     )
     bn.PluginCommand.register_for_function(
         MENU + "Show Handlers for This Function",

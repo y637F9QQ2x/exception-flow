@@ -1,6 +1,15 @@
-"""Known-answer vectors taken from real MSVC output.
+"""Known-answer vectors: the compiled exception tables of a small test program written for this suite.
 
-Source program (compiled with MSVC 14.51.36231, ``cl /O1 /EHsc /GS``):
+The program below was written for these tests and compiled with MSVC
+14.51.36231 (``cl /O1 /EHsc /GS``).  Only data generated for its own two
+functions is kept: their ``.pdata`` entries, unwind info, scope tables, C++
+exception tables, the two ``TypeDescriptor`` records they reference, and the
+first instructions of each function plus the compiler-generated
+``__ehhandler$`` stub of ``kat_cxx``.  No bytes of the C runtime, the C++
+standard library or any other library code are included (only their
+addresses, which the tables point to).  See ``tests/PROVENANCE.md``.
+
+Source program:
 
     extern "C" int kat_filter(unsigned code);          // returns EXCEPTION_EXECUTE_HANDLER for AVs
     extern "C" int kat_seh(volatile int* p) {
@@ -26,9 +35,9 @@ Source program (compiled with MSVC 14.51.36231, ``cl /O1 /EHsc /GS``):
 Three images were built: x64 with the default ``__CxxFrameHandler4``
 (``FH4``), x64 with ``/d2FH4-`` (``__CxxFrameHandler3``, ``FH3``) and x86
 (``_except_handler4`` + ``__CxxFrameHandler3``).  Each entry is ``(rva, hex)``
-copied byte for byte from the linked executable.  The expected decodings in
-the tests come from the compiler's ``/FAs`` listings (which print the tables
-symbolically) and from ``dumpbin /unwindinfo``.
+as the bytes appear in the linked test program.  The expected decodings in
+the tests come from the compiler's ``/FAs`` listings of this program (which
+print the tables symbolically) and from ``dumpbin /unwindinfo``.
 """
 
 from __future__ import annotations
@@ -113,71 +122,6 @@ X86_CHUNKS = [
               "8e114000"),  # HandlerType[3]
     (0x1C90C, "b8514100000000002e3f415672756e74696d655f6572726f7240737464404000"),  # TypeDescriptor
     (0x1C92C, "b8514100000000002e4800"),  # TypeDescriptor (int)
-]  # fmt: skip
-
-# --- x64 unwind codes from the MSVC CRT linked into the FH4 image -------------
-# (unwind RVA, hex, dumpbin /unwindinfo listing)
-CRT_UNWIND = [
-    (0x235B0, "02040300010602060442", [
-        "version 2, flags NHANDLER, prolog 0x4, 3 code slot(s)",
-        "0x01: EPILOG flags=0x0 size=0x1",
-        "0x02: EPILOG offset from end=0x2",
-        "0x04: ALLOC_SMALL size=0x28",
-    ]),
-    (0x228C8, "020204000316000602600170", [
-        "version 2, flags NHANDLER, prolog 0x2, 4 code slot(s)",
-        "0x03: EPILOG flags=0x1 size=0x3",
-        "0x00: EPILOG offset from end=0x0",
-        "0x02: PUSH_NONVOL rsi",
-        "0x01: PUSH_NONVOL rdi",
-    ]),
-    (0x22138, "01090400091205e003700260", [
-        "version 1, flags NHANDLER, prolog 0x9, 4 code slot(s)",
-        "0x09: ALLOC_SMALL size=0x10",
-        "0x05: PUSH_NONVOL r14",
-        "0x03: PUSH_NONVOL rdi",
-        "0x02: PUSH_NONVOL rsi",
-    ]),
-    (0x22144, "219f04009f54080005340700601b00006b1b000038210200", [
-        "version 1, flags CHAININFO, prolog 0x9f, 4 code slot(s)",
-        "0x9f: SAVE_NONVOL rbp offset=0x40",
-        "0x05: SAVE_NONVOL rbx offset=0x38",
-        "chained to 0x1b60-0x1b6b (unwind info 0x22138)",
-    ]),
-    (0x235CC, "19270b551953140113000df00be009d007c005700460033002500000d0720100", [
-        "version 1, flags EHANDLER|UHANDLER, prolog 0x27, 11 code slot(s)",
-        "frame register rbp, offset 0x50",
-        "0x19: SET_FPREG",
-        "0x14: ALLOC_LARGE size=0x98",
-        "0x0d: PUSH_NONVOL r15",
-        "0x0b: PUSH_NONVOL r14",
-        "0x09: PUSH_NONVOL r13",
-        "0x07: PUSH_NONVOL r12",
-        "0x05: PUSH_NONVOL rdi",
-        "0x04: PUSH_NONVOL rsi",
-        "0x03: PUSH_NONVOL rbx",
-        "0x02: PUSH_NONVOL rbp",
-        "handler RVA 0x172d0, data at 0x235ec",
-    ]),
-    (0x2334C, "19350d0024687e00203408012001fe0012f010e00ed00cc00a70096008500000d0720100", [
-        "version 1, flags EHANDLER|UHANDLER, prolog 0x35, 13 code slot(s)",
-        "0x24: SAVE_XMM128 xmm6 offset=0x7e0",
-        "0x20: SAVE_NONVOL rbx offset=0x840",
-        "0x20: ALLOC_LARGE size=0x7f0",
-        "0x12: PUSH_NONVOL r15",
-        "0x10: PUSH_NONVOL r14",
-        "0x0e: PUSH_NONVOL r13",
-        "0x0c: PUSH_NONVOL r12",
-        "0x0a: PUSH_NONVOL rdi",
-        "0x09: PUSH_NONVOL rsi",
-        "0x08: PUSH_NONVOL rbp",
-        "handler RVA 0x172d0, data at 0x23370",
-    ]),
-    (0x23560, "010a03000a68020004a2", [
-        "version 1, flags NHANDLER, prolog 0xa, 3 code slot(s)",
-        "0x0a: SAVE_XMM128 xmm6 offset=0x20",
-        "0x04: ALLOC_SMALL size=0x58",
-    ]),
 ]  # fmt: skip
 
 

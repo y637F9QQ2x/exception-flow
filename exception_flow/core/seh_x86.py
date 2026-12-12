@@ -2,9 +2,13 @@
 
 * ``_except_handler3`` tables are bare arrays of
   ``{EnclosingLevel, FilterFunc, HandlerFunc}`` with ``-1`` as the outermost level.
-* ``_except_handler4`` tables (MSVC ``chandler4.c``) start with four cookie
-  offsets (``GSCookieOffset``, ``GSCookieXOROffset``, ``EHCookieOffset``,
-  ``EHCookieXOROffset``) and use ``-2`` as the outermost level.
+* ``_except_handler4`` tables start with four frame-relative cookie offsets
+  (the GS cookie and its XOR offset, then the EH cookie and its XOR offset)
+  and use ``-2`` as the outermost level.
+
+Both layouts are the publicly described ones (for example in Igor
+Skochinsky's "Reversing Microsoft Visual C++" articles and angr's MSVC
+exception-handling structures); this module is an independent implementation.
 
 The EH4 registration record stores the scope-table pointer XORed with
 ``__security_cookie``; :func:`parse_scopetable4` decodes such a pointer when a
@@ -172,7 +176,7 @@ def parse_scopetable3(
 
 
 def decode_scopetable_pointer(encoded: int, cookie: int) -> int:
-    """``EncodedScopeTable ^ __security_cookie`` (as ``_except_handler4_common`` does)."""
+    """The scope-table address an EH4 registration record holds as ``table ^ __security_cookie``."""
     return (encoded ^ cookie) & _MASK32
 
 
@@ -262,7 +266,7 @@ def guess_scope_table_kind(
 def check_frame_cookies(
     header: EH4Header, frame: BytesLike, frame_base: int, frame_pointer: int, cookie: int
 ) -> FrameCookieCheck:
-    """Validate the frame cookies the way ``ValidateLocalCookies`` does.
+    """Undo the XOR of the frame's EH (and GS) cookie and compare each with the security cookie.
 
     ``frame`` is a snapshot of stack memory starting at address ``frame_base``
     and ``frame_pointer`` is the establisher frame (EBP) value.

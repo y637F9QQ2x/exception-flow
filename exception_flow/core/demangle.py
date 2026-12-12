@@ -10,6 +10,11 @@
 
 They cover what compilers put in catch clauses; anything they do not fully
 understand yields ``None`` so callers can fall back to the raw text.
+
+Back-references and substitutions let a short name expand to a long one, so
+every string the parsers build is capped at :data:`MAX_DEMANGLED` characters
+(the longest type name a :class:`~.models.Handler` holds); a name that would
+decode to more yields ``None``.
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ import re
 import types
 
 __all__ = [
+    "MAX_DEMANGLED",
     "MAX_MANGLED",
     "catch_declarator",
     "itanium_type_name",
@@ -26,6 +32,8 @@ __all__ = [
 ]
 
 MAX_MANGLED = 2048
+MAX_DEMANGLED = 4096
+"""Longest decoded name (equal to ``models.MAX_TYPE_NAME``, so a decoded name always fits a handler)."""
 _MAX_DEPTH = 32
 
 _MSVC_BASIC = types.MappingProxyType({
@@ -89,6 +97,11 @@ class _MsvcParser:
         if self.depth > _MAX_DEPTH:
             raise _Fail
 
+    def bounded(self, text: str) -> str:
+        if len(text) > MAX_DEMANGLED:
+            raise _Fail
+        return text
+
     def number(self) -> int:
         """An encoded integer: ``0``-``9`` are 1-10, otherwise hex digits ``A``-``P`` ended by ``@``."""
         negative = self.peek() == "?"
@@ -125,24 +138,33 @@ class _MsvcParser:
         inner: list[str] = [name]
         args: list[str] = []
         arg_types: list[str] = []
+        size = 0
+
+        def add(value: str) -> None:
+            nonlocal size
+            size += len(value) + 1
+            if size > MAX_DEMANGLED:
+                raise _Fail
+            args.append(value)
+
         while self.peek() != "@":
             if self.peek() == "":
                 raise _Fail
             start = self.pos
             if self.peek(2) == "$0":
                 self.take(2)
-                args.append(str(self.number()))
+                add(str(self.number()))
                 continue
             if self.peek().isdigit():
                 index = int(self.take())
                 if index >= len(arg_types):
                     raise _Fail
-                args.append(arg_types[index])
+                add(arg_types[index])
                 continue
             value = self.type(inner)
             if self.pos - start > 1 and len(arg_types) < 10:
                 arg_types.append(value)
-            args.append(value)
+            add(value)
         self.take()
         self.depth -= 1
         text = ",".join(args)
@@ -152,6 +174,15 @@ class _MsvcParser:
         """A qualified name: fragments up to the terminating ``@``, innermost first."""
         self.enter()
         parts: list[str] = []
+        size = 0
+
+        def add(fragment: str) -> None:
+            nonlocal size
+            size += len(fragment) + 2
+            if size > MAX_DEMANGLED:
+                raise _Fail
+            parts.append(fragment)
+
         while True:
             head = self.peek()
             if head == "":
@@ -163,7 +194,7 @@ class _MsvcParser:
                 index = int(self.take())
                 if index >= len(names):
                     raise _Fail
-                parts.append(names[index])
+                add(names[index])
                 continue
             if self.peek(2) == "?$":
                 self.take(2)
@@ -174,7 +205,7 @@ class _MsvcParser:
                 fragment = self.identifier()
             if fragment not in names and len(names) < 10:
                 names.append(fragment)
-            parts.append(fragment)
+            add(fragment)
         if not parts:
             raise _Fail
         self.depth -= 1
@@ -205,7 +236,7 @@ class _MsvcParser:
         else:
             raise _Fail
         self.depth -= 1
-        return result
+        return self.bounded(result)
 
     def pointer(self, kind: str, names: list[str]) -> str:
         while self.peek() in ("E", "F", "I"):  # __ptr64, __unaligned, __restrict
@@ -216,7 +247,7 @@ class _MsvcParser:
         pointee = self.type(names)
         qualifier = _MSVC_CV[cv]
         base = f"{qualifier} {pointee}" if qualifier else pointee
-        return f"{base} {_MSVC_POINTERS[kind]}"
+        return self.bounded(f"{base} {_MSVC_POINTERS[kind]}")
 
 
 def msvc_type_name(raw: str | None) -> str | None:
@@ -282,6 +313,11 @@ class _ItaniumParser:
     def leave(self) -> None:
         self.depth -= 1
 
+    def bounded(self, text: str) -> str:
+        if len(text) > MAX_DEMANGLED:
+            raise _Fail
+        return text
+
     def remember(self, value: str) -> None:
         if len(self.subs) < 256:
             self.subs.append(value)
@@ -332,13 +368,15 @@ class _ItaniumParser:
     def template_args(self) -> str:
         self.take()  # 'I'
         args = []
+        size = 0
         while self.peek() != "E":
             if self.peek() == "":
                 raise _Fail
-            if self.peek() == "L":
-                args.append(self.literal())
-            else:
-                args.append(self.type())
+            value = self.literal() if self.peek() == "L" else self.type()
+            size += len(value) + 2
+            if size > MAX_DEMANGLED:
+                raise _Fail
+            args.append(value)
         self.take()
         text = ", ".join(args)
         return f"<{text}{' ' if text.endswith('>') else ''}>"
@@ -389,10 +427,10 @@ class _ItaniumParser:
             if head == "I":
                 if prefix is None:
                     raise _Fail
-                prefix += self.template_args()
+                prefix = self.bounded(prefix + self.template_args())
                 self.remember(prefix)
                 continue
-            prefix = self.unqualified(prefix)
+            prefix = self.bounded(self.unqualified(prefix))
             self.remember(prefix)
         self.take()
         if prefix is None:
@@ -411,14 +449,14 @@ class _ItaniumParser:
         elif head in ("P", "R", "O"):
             self.take()
             inner = self.type()
-            result = f"{inner} {'*' if head == 'P' else '&' if head == 'R' else '&&'}"
+            result = self.bounded(f"{inner} {'*' if head == 'P' else '&' if head == 'R' else '&&'}")
             self.remember(result)
         elif head in ("K", "V", "r"):
             qualifiers = []
             while self.peek() in ("r", "V", "K"):
                 qualifiers.append({"r": "restrict", "V": "volatile", "K": "const"}[self.take()])
             inner = self.type()
-            result = " ".join(sorted(qualifiers, key=["const", "volatile", "restrict"].index) + [inner])
+            result = self.bounded(" ".join(sorted(qualifiers, key=["const", "volatile", "restrict"].index) + [inner]))
             self.remember(result)
         elif head == "N":
             result = self.nested()
@@ -427,29 +465,29 @@ class _ItaniumParser:
             result = self.unqualified("std")
             self.remember(result)
             if self.peek() == "I":
-                result += self.template_args()
+                result = self.bounded(result + self.template_args())
                 self.remember(result)
         elif head == "S" and self.peek(2) in _ITANIUM_STD:
             result = _ITANIUM_STD[self.take(2)]
             if self.peek() == "I":
                 self.remember(result)
-                result += self.template_args()
+                result = self.bounded(result + self.template_args())
                 self.remember(result)
         elif head == "S":
             result = self.substitution()
             if self.peek() == "I":
-                result += self.template_args()
+                result = self.bounded(result + self.template_args())
                 self.remember(result)
         elif head.isdigit():
             result = self.source_name()
             self.remember(result)
             if self.peek() == "I":
-                result += self.template_args()
+                result = self.bounded(result + self.template_args())
                 self.remember(result)
         else:
             raise _Fail
         self.leave()
-        return result
+        return self.bounded(result)
 
 
 def itanium_type_name(mangled: str | None) -> str | None:

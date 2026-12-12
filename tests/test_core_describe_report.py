@@ -244,6 +244,22 @@ def test_render_csv_and_json():
     assert address_link(0x401000) == "[0x401000](binaryninja://?expr=0x401000)"
 
 
+def test_render_csv_quotes_bare_carriage_returns():
+    """A name from the binary may hold a bare CR: the row must still read back as one row (Python 3.10 too)."""
+    import csv
+    import io
+
+    from exception_flow.core.report import render_csv
+
+    region = TryRegion(0x1010, 0x1020, [Handler(0x1030, "catch", "Ev\ril")], "msvc-fh4", 0x1000, 1)
+    text = render_csv([region], {0x1000: "fn\rx"}.get)
+    rows = list(csv.reader(io.StringIO(text, newline="")))
+    assert len(rows) == 2  # the header and one row
+    assert rows[1][1] == "fn\rx" and rows[1][9] == "Ev\ril" and rows[1][12] == region.handlers[0].describe()
+    plain = render_csv([TryRegion(0x1010, 0x1020, [Handler(0x1030, "catch", "int")], "msvc-fh4", 0x1000, 1)])
+    assert '"' not in plain  # rows without line breaks keep the minimal quoting
+
+
 def test_render_structure():
     assert render_structure("UNWIND_INFO at 0x10", ["a", "b ``` c"]) == "# UNWIND_INFO at 0x10\n\n```\na\nb ''' c\n```\n"
 

@@ -2,14 +2,14 @@
 
 The record layout follows the Linux Standard Base "Exception Frames" chapter
 (4-byte CIE ids/pointers, ``z`` augmentation data, ``DW_EH_PE_*`` pointer
-encodings); the LSDA layout follows the Itanium C++ ABI as implemented by
-GCC's ``__gxx_personality_v0`` (call-site table, action table, type table and
-exception specifications).
+encodings); the LSDA is the table that the Itanium C++ ABI personality
+routine ``__gxx_personality_v0`` reads (call-site table, action table, type
+table and exception specifications), as GCC and Clang emit it.
 
-Pointer decoding matches GCC's ``read_encoded_value_with_base``: a stored zero
-stays zero (it is never relocated), ``pcrel`` is relative to the address of the
-encoded field, and ``textrel``/``datarel``/``funcrel`` use the bases supplied in
-an :class:`EncodingContext`.  ``DW_EH_PE_indirect`` values are returned as the
+Pointer decoding: a stored zero stays zero (an absent pointer is never
+relocated, which compiler-generated tables rely on), ``pcrel`` is relative to
+the address of the encoded field, and ``textrel``/``datarel``/``funcrel`` use
+the bases supplied in an :class:`EncodingContext`.  ``DW_EH_PE_indirect`` values are returned as the
 address of the pointer slot; only personality pointers and type-table entries
 may use it.
 """
@@ -17,6 +17,7 @@ may use it.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import struct
 import types
 from dataclasses import dataclass, field
@@ -114,6 +115,10 @@ MAX_ACTIONS = 0x10000
 MAX_ACTION_CHAIN = 0x400
 MAX_TYPE_INDEX = 0x10000
 MAX_SPEC_LENGTH = 0x400
+MAX_SPEC_TOTAL = 0x10000
+"""Most exception-specification entries read for one LSDA (specifications may overlap)."""
+MAX_LSDA_ACTION_WORK = 0x100000
+"""Most action records the call sites of one LSDA may reference in total (call sites may share chains)."""
 
 _EXTENDED_LENGTH = 0xFFFFFFFF
 
@@ -613,6 +618,21 @@ class ActionRecord:
     next: int | None = None
 
 
+def _action_chain(by_offset: dict[int, ActionRecord], action_idx: int) -> list[ActionRecord]:
+    """The records ``action_idx`` leads to: each at most once, at most ``MAX_ACTION_CHAIN``, up to a missing one."""
+    chain: list[ActionRecord] = []
+    seen: set[int] = set()
+    current = action_idx - 1 if action_idx else None
+    while current is not None and current not in seen and len(chain) < MAX_ACTION_CHAIN:
+        record = by_offset.get(current)
+        if record is None:
+            break
+        seen.add(current)
+        chain.append(record)
+        current = record.next
+    return chain
+
+
 @dataclass(frozen=True)
 class LSDA:
     """A decoded language-specific data area."""
@@ -641,12 +661,26 @@ class LSDA:
             return self.ttype_target2 == "rel"
         return self.ttype_encoding != DW_EH_PE_omit and bool(self.ttype_encoding & DW_EH_PE_indirect)
 
+    # The lookups below are built once per LSDA (call sites are many and share chains).
+
+    @functools.cached_property
+    def _by_offset(self) -> dict[int, ActionRecord]:
+        return {record.offset: record for record in self.action_table}
+
+    @functools.cached_property
+    def _chains(self) -> dict[int, tuple[ActionRecord, ...]]:
+        return {}  # action_idx -> its chain, filled by actions_for
+
+    @functools.cached_property
+    def _specs(self) -> dict[int, list[int]]:
+        specs: dict[int, list[int]] = {}
+        for value, types_ in self.spec_values:
+            specs.setdefault(value, types_)  # the first specification with a filter wins
+        return specs
+
     def spec_types(self, type_filter: int) -> list[int]:
         """The type values an exception specification filter allows (empty for ``throw()``)."""
-        for value, types_ in self.spec_values:
-            if value == type_filter:
-                return types_
-        return []
+        return self._specs.get(type_filter, [])
 
     def action(self, offset: int) -> ActionRecord | None:
         for record in self.action_table:
@@ -656,18 +690,11 @@ class LSDA:
 
     def actions_for(self, call_site: CallSite) -> list[ActionRecord]:
         """The action chain of ``call_site`` (empty for cleanup-only call sites)."""
-        by_offset = {record.offset: record for record in self.action_table}
-        chain: list[ActionRecord] = []
-        seen: set[int] = set()
-        current = call_site.action_idx - 1 if call_site.action_idx else None
-        while current is not None and current not in seen and len(chain) < MAX_ACTION_CHAIN:
-            record = by_offset.get(current)
-            if record is None:
-                break
-            seen.add(current)
-            chain.append(record)
-            current = record.next
-        return chain
+        chain = self._chains.get(call_site.action_idx)
+        if chain is None:
+            chain = tuple(_action_chain(self._by_offset, call_site.action_idx))
+            self._chains[call_site.action_idx] = chain
+        return list(chain)
 
     def type_entry(self, type_filter: int) -> int | None:
         """Type-table value for a positive filter (0 = catch-all), ``None`` if absent."""
@@ -776,12 +803,33 @@ def parse_lsda(data: BytesLike, offset: int, encoding_ctx: EncodingContext, *, t
             records[current] = ActionRecord(current, type_filter, displacement, following)
             current = following
 
+    # Call sites may share chains: what they reference in total is what a reader walks.
+    chain_lengths: dict[int, int] = {}
+    work = 0
+    for call_site in call_sites:
+        if not call_site.action_idx:
+            continue
+        length = chain_lengths.get(call_site.action_idx)
+        if length is None:
+            length = chain_lengths[call_site.action_idx] = len(_action_chain(records, call_site.action_idx))
+        work += length
+        if work > MAX_LSDA_ACTION_WORK:
+            raise ParseError(f"call sites reference more than {MAX_LSDA_ACTION_WORK} action records in total", offset)
+
     max_index = max([0] + [r.type_filter for r in records.values()])
     if max_index > MAX_TYPE_INDEX:
         raise ParseError(f"type index {max_index} exceeds the limit of {MAX_TYPE_INDEX}", offset)
     tctx = ctx.replace(func_base=region_start)
     exception_specs: list[tuple[int, list[int]]] = []
     target2_specs: list[tuple[int, list[int]]] = []
+    spec_total = 0
+
+    def count_spec_entry(position: int) -> None:
+        nonlocal spec_total
+        spec_total += 1
+        if spec_total > MAX_SPEC_TOTAL:
+            raise ParseError(f"exception specifications hold more than {MAX_SPEC_TOTAL} entries in total", position)
+
     for type_filter in sorted({r.type_filter for r in records.values() if r.type_filter < 0}, reverse=True):
         if ttype_base is None:
             raise ParseError("exception specification without a type table", offset)
@@ -791,6 +839,7 @@ def parse_lsda(data: BytesLike, offset: int, encoding_ctx: EncodingContext, *, t
             while ByteReader(data, position).u32(ctx.big_endian) != 0:
                 if len(values) >= MAX_SPEC_LENGTH:
                     raise ParseError(f"exception specification longer than {MAX_SPEC_LENGTH}", position)
+                count_spec_entry(position)
                 values.append(_target2_value(data, position, 0, tctx, ttype_target2))
                 position += 4
             target2_specs.append((type_filter, values))
@@ -803,6 +852,7 @@ def parse_lsda(data: BytesLike, offset: int, encoding_ctx: EncodingContext, *, t
                 break
             if len(indices) >= MAX_SPEC_LENGTH:
                 raise ParseError(f"exception specification longer than {MAX_SPEC_LENGTH}", spec_reader.tell())
+            count_spec_entry(spec_reader.tell())
             indices.append(index)
             max_index = max(max_index, index)
         exception_specs.append((type_filter, indices))
