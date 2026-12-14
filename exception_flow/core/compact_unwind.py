@@ -22,6 +22,7 @@ personality entries are offsets of the pointer slots holding the routines.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 from .errors import ParseError
 from .reader import ByteReader, BytesLike
@@ -45,8 +46,11 @@ UNWIND_IS_NOT_FUNCTION_START = 0x80000000
 UNWIND_HAS_LSDA = 0x40000000
 UNWIND_PERSONALITY_MASK = 0x30000000
 MAX_COMPACT_ENTRIES = 4_000_000
+"""Most entries plus page-local encodings decoded; also never more than one per 4-byte word of the section."""
 MAX_INDEX_ENTRIES = 0x100000
 MAX_ARRAY = 0x10000
+CANCEL_POLL_EVERY = 256
+"""First-level index entries between two calls of a ``cancelled`` callback."""
 
 
 @dataclass(frozen=True)
@@ -111,7 +115,7 @@ def _page(
     if kind == UNWIND_SECOND_LEVEL_COMPRESSED:
         entry_offset, count = reader.u16(), reader.u16()
         encodings_offset, encodings_count = reader.u16(), reader.u16()
-        budget[0] -= count
+        budget[0] -= count + encodings_count  # pages may share their arrays: the encodings are work too
         if budget[0] < 0:
             raise ParseError("more compact unwind entries than the limit allows", offset)
         local = _array(data, offset + encodings_offset, encodings_count, "page encodings")
@@ -131,8 +135,20 @@ def _page(
     raise ParseError(f"unknown second-level page kind {kind}", offset)
 
 
-def parse_unwind_info(data: BytesLike, *, max_entries: int = MAX_COMPACT_ENTRIES) -> UnwindInfo:
-    """Decode an ``__unwind_info`` section (``data`` starts at the section)."""
+def parse_unwind_info(
+    data: BytesLike, *, max_entries: int = MAX_COMPACT_ENTRIES, cancelled: Callable[[], bool] | None = None
+) -> UnwindInfo:
+    """Decode an ``__unwind_info`` section (``data`` starts at the section).
+
+    ld64 gives every first-level index entry its own second-level page and
+    lists every function once.  A page that an earlier index entry already
+    listed is not decoded again, and only the first entry of a function offset
+    is kept.  Each entry and each page-local encoding is a 4-byte word of the
+    section, so at most ``len(data) // 4`` of them are decoded (and never more
+    than ``max_entries``).  ``cancelled()`` is asked every
+    :data:`CANCEL_POLL_EVERY` index entries; when it returns true an empty
+    result is returned.
+    """
     reader = ByteReader(data)
     version = reader.u32()
     if version != UNWIND_SECTION_VERSION:
@@ -146,20 +162,28 @@ def parse_unwind_info(data: BytesLike, *, max_entries: int = MAX_COMPACT_ENTRIES
         raise ParseError(f"__unwind_info index claims {index_count} entries", 24)
     index_reader = ByteReader(data, index_offset)
     index = [(index_reader.u32(), index_reader.u32(), index_reader.u32()) for _ in range(index_count)]
-    budget = [max_entries]
+    budget = [min(max_entries, reader.end // 4)]
     raw: list[tuple[int, int]] = []
+    pages_seen: set[int] = set()
     for position, (function_offset, page_offset, _) in enumerate(index[:-1]):
-        if page_offset == 0:
+        if cancelled is not None and position % CANCEL_POLL_EVERY == 0 and cancelled():
+            return UnwindInfo(version, common, personalities, [], [])
+        if page_offset == 0 or page_offset in pages_seen:
             continue
+        pages_seen.add(page_offset)
         page = _page(data, page_offset, function_offset, common, budget)
         if page and page[0][0] < function_offset:
             raise ParseError(f"second-level page {position} starts before its index entry", page_offset)
         raw += page
     raw.sort()
+    unique: list[tuple[int, int]] = []
+    for pair in raw:  # the first pair of each function offset
+        if not unique or unique[-1][0] != pair[0]:
+            unique.append(pair)
     sentinel = index[-1][0] if index else None
     entries: list[CompactEntry] = []
-    for position, (function_offset, encoding) in enumerate(raw):
-        following = raw[position + 1][0] if position + 1 < len(raw) else sentinel
+    for position, (function_offset, encoding) in enumerate(unique):
+        following = unique[position + 1][0] if position + 1 < len(unique) else sentinel
         end = following if following is not None and following > function_offset else None
         entries.append(CompactEntry(function_offset, end, encoding))
     lsdas: list[CompactLsda] = []

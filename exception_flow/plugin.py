@@ -669,7 +669,7 @@ def _parse_action(kind: str, label: str) -> Callable[[Any, int], _ReportTask]:
         options = _options(bv)
 
         def work(progress: adapter.Progress) -> tuple[str, list[str]]:
-            title, lines = adapter.describe_at(bv, addr, kind, options)
+            title, lines = adapter.describe_at(bv, addr, kind, options, progress)
             return f"{title} at {addr:#x}", lines
 
         def failed(exc: ParseError) -> None:

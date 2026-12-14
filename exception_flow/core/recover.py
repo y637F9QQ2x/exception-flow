@@ -23,6 +23,7 @@ from .unwind_x64 import CScopeRecord
 __all__ = [
     "GCC_COMPATIBLE_PERSONALITIES",
     "INCOMPATIBLE_PERSONALITIES",
+    "MAX_FUNCINFO_HANDLER_REFS",
     "MAX_FUNCINFO_RANGES",
     "MAX_LSDA_HANDLERS",
     "MAX_X86_SITES",
@@ -52,9 +53,12 @@ __all__ = [
 ]
 
 MAX_LSDA_HANDLERS = 0x40000
+"""Most handlers plus exception-specification entries the regions of one LSDA may hold."""
 MAX_X86_SITES = 0x40000
 MAX_FUNCINFO_RANGES = 0x40000
 """Most state runs the try blocks (or unwind/scope chains) of one table may cover in total."""
+MAX_FUNCINFO_HANDLER_REFS = 0x40000
+"""Most handler entries the regions of one FuncInfo may hold in total (each run of a try block repeats its handlers)."""
 SCAN_WINDOW = 1 << 20
 """Bytes searched per regular-expression call (see :func:`windowed_matches`)."""
 
@@ -574,9 +578,19 @@ def state_ranges(
 
 
 def try_block_handlers(
-    block: TryBlockMap, image_base: int, type_namer: Callable[[str | None], str | None] = pretty_rtti_name
+    block: TryBlockMap,
+    image_base: int,
+    type_namer: Callable[[str | None], str | None] = pretty_rtti_name,
+    *,
+    declarators: dict[tuple[str | None, int], str | None] | None = None,
 ) -> list[Handler]:
-    """The catch clauses of a try block, with declarators, catch-object offsets and continuations."""
+    """The catch clauses of a try block, with declarators, catch-object offsets and continuations.
+
+    ``declarators`` (shared by the try blocks of one table) memoises the
+    declarator of each ``(type name, adjectives)``, so handlers that catch the
+    same type share one string.
+    """
+    names = {} if declarators is None else declarators
     handlers = []
     for item in block.handlers:
         address = image_base + item.handler_addr
@@ -588,8 +602,10 @@ def try_block_handlers(
         if item.is_catch_all:
             handlers.append(Handler(address, "catch_all", **details))  # type: ignore[arg-type]
         else:
-            name = _bounded_name(catch_declarator(type_namer(item.type_rtti_name), item.adjectives))
-            handlers.append(Handler(address, "catch", name, **details))  # type: ignore[arg-type]
+            key = (item.type_rtti_name, item.adjectives & 0x0B)  # the const, volatile and reference bits
+            if key not in names:
+                names[key] = _bounded_name(catch_declarator(type_namer(item.type_rtti_name), item.adjectives))
+            handlers.append(Handler(address, "catch", names[key], **details))  # type: ignore[arg-type]
     return handlers
 
 
@@ -627,7 +643,8 @@ def regions_from_funcinfo(
     ``approximate``.  ``state`` is the block's ``try_low``.  Handler and type
     addresses are RVAs on x64, so ``image_base`` is added; pass 0 for x86
     virtual addresses.  Raises :class:`ParseError` when the try blocks would
-    cover more than :data:`MAX_FUNCINFO_RANGES` runs in total.
+    cover more than :data:`MAX_FUNCINFO_RANGES` runs, or their regions would
+    hold more than :data:`MAX_FUNCINFO_HANDLER_REFS` handler entries, in total.
     """
     source = "msvc-fh4" if info.version == 4 else "msvc-fh3"
     flags = _funcinfo_flags(info)
@@ -636,11 +653,17 @@ def regions_from_funcinfo(
     groups = _RunGroups(runs)
     spans = [groups.span(block.try_low, block.try_high) for block in info.try_blocks]
     total = 0
-    for span in spans:  # count first: nothing is built for a table that covers too much
-        total += groups.span_count(span)
+    refs = 0
+    for block, span in zip(info.try_blocks, spans):  # count first: nothing is built for a table that covers too much
+        count = groups.span_count(span)
+        total += count
         _check_work(total, "FuncInfo try blocks")
+        refs += max(count, 1) * max(len(block.handlers), 1)
+        if refs > MAX_FUNCINFO_HANDLER_REFS:
+            raise ParseError(f"FuncInfo try blocks hold more than {MAX_FUNCINFO_HANDLER_REFS} handler entries in total")
+    declarators: dict[tuple[str | None, int], str | None] = {}
     for block, (lo, hi) in zip(info.try_blocks, spans):
-        handlers = try_block_handlers(block, image_base, type_namer)
+        handlers = try_block_handlers(block, image_base, type_namer, declarators=declarators)
         ranges = _ranges(groups, groups.states[lo:hi]) if runs else []
         if ranges:
             for start, end in ranges:
@@ -715,29 +738,36 @@ def regions_from_lsda(
     max_handlers: int = MAX_LSDA_HANDLERS,
     source: str = "dwarf-lsda",
     personality: str | None = None,
-    catch_blocks: Mapping[int, int] | None = None,
+    catch_blocks: Mapping[tuple[int, int] | int, int] | None = None,
     truncated: Callable[[], None] | None = None,
 ) -> list[TryRegion]:
     """One region per call site that has a landing pad and (unless ``include_cleanups``) a catch.
 
     Handlers point at the landing pad, where control arrives before the
-    selector picks a catch clause, unless ``catch_blocks`` maps the clause's
-    type filter to the catch block found behind the pad (the pad is then kept
-    in ``landing_pad``).  ``type_name(value, indirect)`` names a type-table
-    entry; ``state`` is the call-site index.  Names longer than a region can
-    hold are cut, and so are long exception specifications; a call site whose
-    end lies past the address space is skipped.  ``truncated()`` is called
-    when more than ``max_handlers`` handlers stop the decoding.
+    selector picks a catch clause, unless ``catch_blocks`` maps the call
+    site's ``(landing pad, type filter)`` to the catch block found behind that
+    pad (the pad is then kept in ``landing_pad``); a plain type-filter key, the
+    older form, applies to every pad.  ``type_name(value, indirect)`` names a
+    type-table entry; ``state`` is the call-site index.  Names longer than a
+    region can hold are cut, and so are long exception specifications; a call
+    site whose end lies past the address space is skipped.  ``max_handlers``
+    counts handlers plus the entries of their exception specifications, and
+    ``truncated()`` is called when that budget stops the decoding.
     """
     regions: list[TryRegion] = []
     budget = max_handlers
     blocks = catch_blocks or {}
     personality = _bounded_name(personality)
+    specs: dict[int, tuple[str, ...]] = {}  # call sites sharing a filter share its names
 
     def name_of(value: int | None) -> str | None:
         if type_name is None or value is None:
             return None
         return _bounded_name(type_name(value, lsda.ttype_indirect))
+
+    def catch_target(pad: int, type_filter: int) -> int:
+        target = blocks.get((pad, type_filter))
+        return blocks.get(type_filter, pad) if target is None else target
 
     for index, site in enumerate(lsda.call_sites):
         pad = site.landing_pad_addr
@@ -750,20 +780,22 @@ def regions_from_lsda(
         for action in actions:
             if action.type_filter > 0:
                 value = lsda.type_entry(action.type_filter)
-                target = blocks.get(action.type_filter, pad)
+                target = catch_target(pad, action.type_filter)
                 landing = pad if target != pad else None
                 if value == 0:
                     handlers.append(Handler(target, "catch_all", landing_pad=landing))
                 else:
                     handlers.append(Handler(target, "catch", name_of(value), landing_pad=landing))
             elif action.type_filter < 0:
-                allowed = _spec_names(lsda.spec_types(action.type_filter), name_of)
+                allowed = specs.get(action.type_filter)
+                if allowed is None:
+                    allowed = specs[action.type_filter] = _spec_names(lsda.spec_types(action.type_filter), name_of)
                 handlers.append(Handler(pad, "exception_spec", spec_types=allowed))
             elif include_cleanups:
                 handlers.append(Handler(pad, "cleanup"))
         if not handlers:
             continue
-        budget -= len(handlers)
+        budget -= sum(1 + len(handler.spec_types) for handler in handlers)
         if budget < 0:
             if truncated is not None:
                 truncated()

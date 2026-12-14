@@ -226,6 +226,68 @@ def test_compact_unwind_errors():
         compact_unwind.parse_unwind_info(raw[:30])
 
 
+def _counting_arrays(monkeypatch) -> list[int]:
+    """Record how many words each ``_array`` call decodes."""
+    decoded: list[int] = []
+    array = compact_unwind._array
+
+    def counting(data, offset, count, what):
+        decoded.append(count)
+        return array(data, offset, count, what)
+
+    monkeypatch.setattr(compact_unwind, "_array", counting)
+    return decoded
+
+
+def test_compact_unwind_shared_page_is_decoded_once(monkeypatch):
+    from ef_hostile import shared_page_unwind_info
+
+    decoded = _counting_arrays(monkeypatch)
+    data = shared_page_unwind_info(10000, 0, encodings=0xFFFF)  # every index entry names one 0xFFFF-encoding page
+    info = compact_unwind.parse_unwind_info(data)
+    assert info.entries == [] and decoded == [1, 0, 0xFFFF]  # common, personalities, then the page once
+    assert sum(decoded) <= len(data) // 4  # unbounded, this was 10000 x 0xFFFF words
+
+
+def test_compact_unwind_overlapping_headers_are_budgeted(monkeypatch):
+    from ef_hostile import shared_array_unwind_info
+
+    decoded = _counting_arrays(monkeypatch)
+    data = shared_array_unwind_info(16, entries=False)  # 16 distinct headers sharing one 0xFFFF-encoding array
+    with pytest.raises(ParseError, match="limit"):
+        compact_unwind.parse_unwind_info(data)
+    assert sum(decoded) <= len(data) // 4
+    entries = shared_array_unwind_info(16, entries=True)  # and sharing one 0xFFFF-entry array
+    with pytest.raises(ParseError, match="limit"):
+        compact_unwind.parse_unwind_info(entries)
+    fits = compact_unwind.parse_unwind_info(shared_array_unwind_info(1, entries=True))
+    assert len(fits.entries) == 1 <= len(shared_array_unwind_info(1, entries=True)) // 4
+
+
+def test_compact_unwind_shared_pages_and_duplicate_offsets():
+    from ef_hostile import COMPACT_ENCODING, shared_page_unwind_info
+
+    data = shared_page_unwind_info(61, 0xFFFF, lsdas=64)  # 61 rows naming one page of 0xFFFF copies of one function
+    info = compact_unwind.parse_unwind_info(data)
+    assert len(data) == 263440 and len(info.lsdas) == 64
+    assert info.entries == [compact_unwind.CompactEntry(0x1000, 0x2000, COMPACT_ENCODING)]  # ends at the sentinel
+    assert len(compact_unwind.parse_unwind_info(shared_page_unwind_info(1, 0xFFFF)).entries) == 1  # one page alone
+
+
+def test_compact_unwind_stops_when_cancelled(monkeypatch):
+    from ef_hostile import shared_page_unwind_info
+
+    decoded = _counting_arrays(monkeypatch)
+    data = shared_page_unwind_info(3, 4, lsdas=2)
+    info = compact_unwind.parse_unwind_info(data, cancelled=lambda: True)
+    assert info.entries == [] and info.lsdas == [] and decoded == [1, 0]  # no page was decoded
+    asked: list[int] = []
+    many = shared_page_unwind_info(600, 4)
+    compact_unwind.parse_unwind_info(many, cancelled=lambda: asked.append(1) or False)
+    assert len(asked) == 3  # every CANCEL_POLL_EVERY index entries
+    assert len(compact_unwind.parse_unwind_info(data, cancelled=lambda: False).entries) == 1
+
+
 # ---------------------------------------------------------------- ARM EHABI
 
 

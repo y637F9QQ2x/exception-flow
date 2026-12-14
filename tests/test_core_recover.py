@@ -776,3 +776,113 @@ def test_x86_scans_stop_when_cancelled(monkeypatch):
     assert scan_x86_sites(code, base, {0x401380: "eh4"}, cancelled=cancelled) == []  # stopped after the first window
     assert immediate_sites(code, base) and immediate_sites(code, base, cancelled=cancelled) == {}
     assert asked
+
+
+# ------------------------------------------- handler work across shared tables
+
+
+def _wide_funcinfo(runs: int, catches: int = 0x1000) -> FuncInfo:
+    """One try block with ``catches`` catch(...) handlers, entered by ``runs`` separate runs of state 0."""
+    entries = [IPStateEntry(0x1000 + 2 * index, -1 if index % 2 else 0) for index in range(2 * runs)]
+    block = TryBlockMap(0, 0, 0, [HandlerType(0, None, 0, 0x5000 + index) for index in range(catches)])
+    return FuncInfo(4, 0, 1, [UnwindMapEntry(-1, 0)], [block], entries)
+
+
+def test_funcinfo_handler_entries_are_capped():
+    started = time.process_time()
+    with pytest.raises(ParseError, match="FuncInfo try blocks hold more than 262144 handler entries in total"):
+        regions_from_funcinfo(_wide_funcinfo(65), chunk_end=lambda ip: 0x1000 + 4 * 65)  # 65 runs x 4096 handlers
+    assert time.process_time() - started < 30  # an algorithmic bound, not a benchmark
+    regions = regions_from_funcinfo(_wide_funcinfo(64), chunk_end=lambda ip: 0x1000 + 4 * 64)  # exactly the limit
+    assert len(regions) == 64 and sum(len(region.handlers) for region in regions) == recover.MAX_FUNCINFO_HANDLER_REFS
+    blocks = [TryBlockMap(0, 0, 0, [HandlerType(0, None, 0, 0x5000)])] * 4  # one handler per block: as before
+    small = [IPStateEntry(0x1000 + 2 * index, -1 if index % 2 else 0) for index in range(64)]
+    assert len(regions_from_funcinfo(FuncInfo(4, 0, 1, [], blocks, small), chunk_end=lambda ip: 0x1080)) == 4 * 32
+
+
+def test_funcinfo_handler_limit_is_read_at_call_time(monkeypatch):
+    info = _wide_funcinfo(2, catches=8)
+    assert len(regions_from_funcinfo(info, chunk_end=lambda ip: 0x1008)) == 2
+    monkeypatch.setattr(recover, "MAX_FUNCINFO_HANDLER_REFS", 15)
+    with pytest.raises(ParseError, match="hold more than 15 handler entries"):
+        regions_from_funcinfo(info, chunk_end=lambda ip: 0x1008)
+    monkeypatch.setattr(recover, "MAX_FUNCINFO_HANDLER_REFS", 16)
+    assert len(regions_from_funcinfo(info, chunk_end=lambda ip: 0x1008)) == 2
+    unrun = FuncInfo(3, 0x19930522, 1, [UnwindMapEntry(-1, 0)], [TryBlockMap(0, 0, 0, info.try_blocks[0].handlers * 2)], [])
+    assert len(regions_from_funcinfo(unrun, function_range=(0x1000, 0x1100))) == 1  # no runs: the whole function, once
+    unrun = FuncInfo(3, 0x19930522, 1, [UnwindMapEntry(-1, 0)], [TryBlockMap(0, 0, 0, info.try_blocks[0].handlers * 3)], [])
+    with pytest.raises(ParseError, match="hold more than 16 handler entries"):
+        regions_from_funcinfo(unrun, function_range=(0x1000, 0x1100))
+
+
+def test_funcinfo_handler_limit_through_the_parser():
+    rows = 130  # 65 runs of state 0
+    handlers = 0x60 + 8 * rows
+    image = bytearray(handlers + 20 * 0x1000)
+    struct.pack_into("<IiIIIIIiII", image, 0, 0x19930522, 1, 0x40, 1, 0x48, rows, 0x60, 0, 0, 0)
+    struct.pack_into("<iI", image, 0x40, -1, 0)
+    struct.pack_into("<iiiiI", image, 0x48, 0, 0, 0, 0x1000, handlers)
+    for index in range(rows):
+        struct.pack_into("<Ii", image, 0x60 + 8 * index, 0x1000 + 2 * index, -1 if index % 2 else 0)
+    for index in range(0x1000):
+        struct.pack_into("<IIiIi", image, handlers + 20 * index, 0, 0, 0, 0x5000 + index, 0)
+    info = parse_funcinfo(image, 0, x64=True)
+    assert len(info.try_blocks[0].handlers) == 0x1000 and len(info.ip_to_state) == rows
+    with pytest.raises(ParseError, match="handler entries in total"):
+        regions_from_funcinfo(info, image_base=0x140000000, chunk_end=lambda ip: 0x1000 + 2 * rows)
+
+
+def test_funcinfo_declarators_are_shared():
+    handlers = [HandlerType(0x9, ".?AVexception@std@@", 0, 0x5000 + index, 0x9000) for index in range(64)]
+    handlers += [HandlerType(0x1, ".?AVexception@std@@", 0, 0x6000 + index, 0x9000) for index in range(8)]
+    blocks = [TryBlockMap(0, 0, 0, handlers), TryBlockMap(0, 0, 0, list(handlers))]
+    entries = [IPStateEntry(0x1000 + 2 * index, -1 if index % 2 else 0) for index in range(8)]
+    regions = regions_from_funcinfo(FuncInfo(4, 0, 1, [UnwindMapEntry(-1, 0)], blocks, entries), chunk_end=lambda ip: 0x1010)
+    references = [h.type_name for r in regions for h in r.handlers if h.type_name == "const class std::exception &"]
+    constants = [h.type_name for r in regions for h in r.handlers if h.type_name == "const class std::exception"]
+    assert len(references) == 2 * 4 * 64 and len({id(name) for name in references}) == 1
+    assert len(constants) == 2 * 4 * 8 and len({id(name) for name in constants}) == 1
+    assert try_block_handlers(blocks[0], 0)[0].type_name == "const class std::exception &"  # without a shared memo
+
+
+def _spec_lsda(sites: int) -> LSDA:
+    """``sites`` call sites whose one action is a 300-type exception specification."""
+    call_sites = [CallSite(4 * index, 4, 0x40, 1, 0x1000 + 4 * index, 0x1040 + index) for index in range(sites)]
+    return LSDA(0, 0x1000, 0xFF, 0x9B, 1, call_sites, [ActionRecord(0, -1, 0)], [],
+                spec_values=[(-1, list(range(0x7000, 0x7000 + 300)))])  # fmt: skip
+
+
+def test_regions_from_lsda_charges_exception_specifications():
+    cut: list[int] = []
+    regions = regions_from_lsda(_spec_lsda(4), max_handlers=600, truncated=lambda: cut.append(1))
+    assert len(regions) == 2 and cut == [1]  # 1 + 256 entries per handler: the third one is past 600
+    whole = regions_from_lsda(_spec_lsda(4), truncated=lambda: cut.append(2))
+    assert len(whole) == 4 and cut == [1]
+    specs = [region.handlers[0].spec_types for region in whole]
+    assert len(specs[0]) == MAX_DETAIL_ITEMS and all(spec is specs[0] for spec in specs)  # one tuple, shared
+
+
+def test_regions_from_lsda_catch_blocks_are_per_landing_pad():
+    sites = [CallSite(0, 4, 0x40, 1, 0x1000, 0x1040), CallSite(4, 4, 0x60, 1, 0x1004, 0x1060),
+             CallSite(8, 4, 0x80, 1, 0x1008, 0x1080)]  # fmt: skip
+    lsda = LSDA(0, 0x1000, 0xFF, 0x9B, 1, sites, [ActionRecord(0, 1, 0)], [0x6000])
+    regions = regions_from_lsda(lsda, catch_blocks={(0x1040, 1): 0x1048, (0x1060, 1): 0x1068})
+    assert [(h.addr, h.landing_pad) for r in regions for h in r.handlers] == [(0x1048, 0x1040), (0x1068, 0x1060), (0x1080, None)]
+    first_at_its_pad = regions_from_lsda(lsda, catch_blocks={(0x1060, 1): 0x1068})  # the first pad holds its catch
+    assert [(h.addr, h.landing_pad) for r in first_at_its_pad for h in r.handlers] == [
+        (0x1040, None), (0x1068, 0x1060), (0x1080, None)
+    ]
+
+
+def test_catch_blocks_follow_their_own_landing_pad_property():
+    rng = random.Random(2212)
+    for _ in range(2000):
+        pads = [0x1040 + 0x20 * index for index in range(rng.randint(1, 4))]
+        sites = [CallSite(4 * i, 4, 0, 1 + 2 * rng.randrange(3), 0x1000 + 4 * i, rng.choice(pads)) for i in range(rng.randint(1, 6))]
+        actions = [ActionRecord(0, 1, 0), ActionRecord(2, 2, 0), ActionRecord(4, 1, -3, 2)]
+        lsda = LSDA(0, 0x1000, 0xFF, 0x9B, 1, sites, actions, [0x6000, 0])
+        blocks = {(pad, type_filter): pad + 8 * type_filter for pad in pads for type_filter in (1, 2) if rng.random() < 0.5}
+        for site, region in zip(sites, regions_from_lsda(lsda, catch_blocks=blocks)):
+            for handler, action in zip(region.handlers, lsda.actions_for(site)):
+                assert handler.addr == blocks.get((site.landing_pad_addr, action.type_filter), site.landing_pad_addr)
+                assert handler.landing_pad == (site.landing_pad_addr if handler.addr != site.landing_pad_addr else None)

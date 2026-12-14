@@ -283,3 +283,55 @@ def test_describe_remaining_variants():
     assert bare[0] == "FuncInfo4 at 0x0, header 0x00, function start 0x0" and len(bare) == 2
     xdata = Arm64XData(0, 0x10, 0, False, False, 0, 0, (), b"")
     assert xdata.describe() == ["function length 0x10, version 0, no exception data, 0 code word(s)", "0 epilog scope(s)"]
+
+
+# --------------------------------------------------------------- size caps
+
+
+def test_described_tables_are_capped():
+    from exception_flow.core.cxx_eh import FuncInfo, HandlerType, IPStateEntry, TryBlockMap, UnwindMapEntry
+    from exception_flow.core.describe import MAX_DESCRIBED_ENTRIES, MAX_STRUCTURE_LINES
+
+    entries = [IPStateEntry(0x1000 + index, index % 3 - 1) for index in range(100_000)]
+    info = FuncInfo(4, 0, 1, [UnwindMapEntry(-1, 0)], [], entries, header=0)
+    lines = describe_funcinfo(info, 0x140000000)
+    assert len(lines) <= MAX_STRUCTURE_LINES and "100000 IP-to-state entries" in lines
+    assert lines[-1] == f"  ... {100_000 - MAX_DESCRIBED_ENTRIES} more IP-to-state entries"
+    assert lines[-2] == f"  {0x140000000 + 0x1000 + MAX_DESCRIBED_ENTRIES - 1:#x}: state {(MAX_DESCRIBED_ENTRIES - 1) % 3 - 1}"
+    handlers = [HandlerType(0, None, 0, 0x5000 + index) for index in range(0x1000)]
+    wide = FuncInfo(4, 0, 0x40000, [UnwindMapEntry(-1, 0)] * 0x40000, [TryBlockMap(0, 0, 0, handlers)] * 600, entries,
+                    header=0)  # fmt: skip
+    lines = describe_funcinfo(wide)
+    assert len(lines) == MAX_STRUCTURE_LINES and lines[-1].startswith("... the rest is not shown")
+    assert f"  ... {0x40000 - MAX_DESCRIBED_ENTRIES} more states" in lines
+    assert f"    ... {0x1000 - MAX_DESCRIBED_ENTRIES} more catch handlers" in lines
+    from exception_flow.core.unwind_x64 import CScopeRecord as Record
+
+    records = describe_c_scope_table([Record(0x10, 0x20, 0x30, 0)] * 300)
+    assert records[0] == "300 scope record(s)" and records[-1] == "... 44 more scope records" and len(records) == 258
+    levels = describe_scope_entries([ScopeEntry(-1, 0, 5)] * 1000)
+    assert levels[0] == "1000 try level(s)" and levels[-1] == "... 744 more try levels" and len(levels) == 258
+
+
+def test_described_lsdas_are_capped():
+    from exception_flow.core.describe import MAX_SPEC_SHOWN, MAX_STRUCTURE_LINES
+
+    sites = [CallSite(index, 1, 2, 1, index, 2) for index in range(20_000)]
+    spec = list(range(0x6000, 0x6000 + 1023))
+    lsda = LSDA(0, 0, 0xFF, 0x03, 1, sites, [ActionRecord(0, -1, 0)], [0x10] * 600, spec_values=[(-1, spec)])
+    lines = describe_lsda(lsda)
+    assert len(lines) <= MAX_STRUCTURE_LINES and sum(len(line) for line in lines) < 1 << 20  # was 392 MiB at this size
+    specification = "      filter -1: exception specification -1: throw(" + ", ".join(
+        f"{value:#x}" for value in spec[:MAX_SPEC_SHOWN]) + f", ... {1023 - MAX_SPEC_SHOWN} more)"  # fmt: skip
+    assert lines[3] == specification
+    assert "  ... 19744 more call sites" in lines
+    assert lines[-1].startswith("  type table: 1=0x10, 2=0x10") and lines[-1].endswith(", ... 344 more")
+    chain = [ActionRecord(2 * index, 1, 1, 2 * index + 2) for index in range(299)] + [ActionRecord(598, 1, 0)]
+    long = LSDA(0, 0, 0xFF, 0x03, 1, sites[:1], chain, [0x10])
+    lines = describe_lsda(long)
+    assert lines[-2] == "      ... 44 more actions" and len(lines) == 2 + 1 + 256 + 1 + 1
+    twenty = [ActionRecord(2 * index, 1, 1, 2 * index + 2) for index in range(19)] + [ActionRecord(38, 1, 0)]
+    crowded = LSDA(0, 0, 0xFF, 0x03, 1, sites[:300], twenty, [0x10])  # 256 call sites x 21 lines each
+    lines = describe_lsda(crowded)
+    assert len(lines) == MAX_STRUCTURE_LINES and lines[-2] == "      filter 1: catch type 0x10"
+    assert lines[-1] == f"... the rest is not shown (a description holds at most {MAX_STRUCTURE_LINES} lines)"

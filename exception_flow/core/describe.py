@@ -4,6 +4,11 @@ Every location is printed as a virtual address when the caller passes the
 base the structure's positions are relative to (``image_base`` for RVAs,
 ``data_addr`` for positions in a section buffer); an RVA, where useful, is
 labelled as such.  Without a base the raw positions are printed.
+
+Parsed tables can be huge (and hostile ones share storage), so every table
+shows at most :data:`MAX_DESCRIBED_ENTRIES` rows followed by ``... N more``,
+an exception specification at most :data:`MAX_SPEC_SHOWN` types, and one
+description at most :data:`MAX_STRUCTURE_LINES` lines.
 """
 
 from __future__ import annotations
@@ -20,6 +25,9 @@ from .seh_x86 import EH4Header, ScopeEntry
 from .unwind_x64 import CScopeRecord, RuntimeFunction, UnwindInfo
 
 __all__ = [
+    "MAX_DESCRIBED_ENTRIES",
+    "MAX_SPEC_SHOWN",
+    "MAX_STRUCTURE_LINES",
     "describe_arm64_xdata",
     "describe_c_scope_table",
     "describe_cie",
@@ -38,6 +46,49 @@ _UW4_KINDS = types.MappingProxyType({
     UW4_DTOR_WITH_PTR_TO_OBJ: "destructor with pointer to object",
     UW4_RVA: "unwind funclet",
 })
+
+MAX_DESCRIBED_ENTRIES = 256
+"""Rows shown per table (unwind map, try blocks, handlers, IP-to-state map, call sites, actions, records)."""
+MAX_STRUCTURE_LINES = 2000
+"""Lines in one structure's description, including the line that says it was cut."""
+MAX_SPEC_SHOWN = 16
+"""Types shown per exception specification."""
+
+
+class _Lines:
+    """The lines of one description: appending stops once :data:`MAX_STRUCTURE_LINES` would be passed."""
+
+    __slots__ = ("lines", "cut")
+
+    def __init__(self, lines: list[str]) -> None:
+        self.lines = lines
+        self.cut = False
+
+    def add(self, line: str) -> bool:
+        """Append ``line``; ``False`` (and nothing appended) once the description is full."""
+        if len(self.lines) >= MAX_STRUCTURE_LINES - 1:
+            self.cut = True
+            return False
+        self.lines.append(line)
+        return True
+
+    def more(self, total: int, what: str, indent: str = "  ") -> None:
+        """Say how many of ``total`` rows were left out, when :data:`MAX_DESCRIBED_ENTRIES` cut the table."""
+        if total > MAX_DESCRIBED_ENTRIES:
+            self.add(f"{indent}... {total - MAX_DESCRIBED_ENTRIES} more {what}")
+
+    def done(self) -> list[str]:
+        if self.cut:
+            self.lines.append(f"... the rest is not shown (a description holds at most {MAX_STRUCTURE_LINES} lines)")
+        return self.lines
+
+
+def _joined(shown: Sequence[str], total: int) -> str:
+    """The ``shown`` items (the first of ``total``) joined by commas, then ``... N more`` for the rest."""
+    text = ", ".join(shown)
+    if total > len(shown):
+        text += f", ... {total - len(shown)} more"
+    return text
 
 
 def _place(base: int | None) -> Callable[[int], str]:
@@ -78,16 +129,18 @@ def describe_arm64_xdata(xdata: Arm64XData, image_base: int | None = None) -> li
 
 
 def describe_c_scope_table(records: Sequence[CScopeRecord], image_base: int = 0) -> list[str]:
-    lines = [f"{len(records)} scope record(s)"]
-    for index, record in enumerate(records):
+    out = _Lines([f"{len(records)} scope record(s)"])
+    for index, record in enumerate(records[:MAX_DESCRIBED_ENTRIES]):
         span = f"[{index}] {image_base + record.begin:#x}-{image_base + record.end:#x}"
         if record.is_finally:
-            lines.append(f"{span} __finally {image_base + record.handler:#x}")
+            line = f"{span} __finally {image_base + record.handler:#x}"
         elif record.is_constant_filter:
-            lines.append(f"{span} __except(EXCEPTION_EXECUTE_HANDLER) -> {image_base + record.target:#x}")
+            line = f"{span} __except(EXCEPTION_EXECUTE_HANDLER) -> {image_base + record.target:#x}"
         else:
-            lines.append(f"{span} __except(filter {image_base + record.handler:#x}) -> {image_base + record.target:#x}")
-    return lines
+            line = f"{span} __except(filter {image_base + record.handler:#x}) -> {image_base + record.target:#x}"
+        out.add(line)
+    out.more(len(records), "scope records", "")
+    return out.done()
 
 
 def describe_scope_entries(entries: Sequence[ScopeEntry], header: EH4Header | None = None) -> list[str]:
@@ -102,10 +155,12 @@ def describe_scope_entries(entries: Sequence[ScopeEntry], header: EH4Header | No
             f"{gs}; EH cookie at frame{header.eh_cookie_offset:+#x} xor frame{header.eh_cookie_xor_offset:+#x}"
         )
     lines.append(f"{len(entries)} try level(s)")
-    for level, entry in enumerate(entries):
+    out = _Lines(lines)
+    for level, entry in enumerate(entries[:MAX_DESCRIBED_ENTRIES]):
         kind = "__finally" if entry.is_finally else f"__except filter {entry.filter_addr:#x}"
-        lines.append(f"[{level}] enclosing {entry.enclosing_level}: {kind} handler {entry.handler_addr:#x}")
-    return lines
+        out.add(f"[{level}] enclosing {entry.enclosing_level}: {kind} handler {entry.handler_addr:#x}")
+    out.more(len(entries), "try levels", "")
+    return out.done()
 
 
 def describe_funcinfo(
@@ -139,17 +194,20 @@ def describe_funcinfo(
         if info.eh_flags is not None:
             lines.append(f"EH flags {info.eh_flags:#x}")
     lines.append(f"{info.max_state} state(s), /EHs: {'yes' if info.ehs else 'no'}, noexcept: {'yes' if info.noexcept else 'no'}")
-    for state, entry in enumerate(info.unwind_map):
+    out = _Lines(lines)
+    for state, entry in enumerate(info.unwind_map[:MAX_DESCRIBED_ENTRIES]):
         if entry.action:
             kind = _UW4_KINDS.get(entry.kind or 0, "unwind action")
             action = f"{kind} {image_base + entry.action:#x}"
         else:
             action = "no action"
         extra = "" if entry.object_offset is None else f", object at frame{entry.object_offset:+#x}"
-        lines.append(f"  state {state} -> {entry.to_state}: {action}{extra}")
-    for index, block in enumerate(info.try_blocks):
-        lines.append(f"try block {index}: states {block.try_low}-{block.try_high}, catches up to {block.catch_high}")
-        for handler in block.handlers:
+        out.add(f"  state {state} -> {entry.to_state}: {action}{extra}")  # the first rows: always within the line cap
+    out.more(len(info.unwind_map), "states")
+    for index, block in enumerate(info.try_blocks[:MAX_DESCRIBED_ENTRIES]):
+        if not out.add(f"try block {index}: states {block.try_low}-{block.try_high}, catches up to {block.catch_high}"):
+            break
+        for handler in block.handlers[:MAX_DESCRIBED_ENTRIES]:
             if handler.is_catch_all:
                 kind = "catch (...)"
             else:
@@ -165,11 +223,17 @@ def describe_funcinfo(
                 else:
                     shown = [code(c) for c in handler.continuations]
                 details.append("continues at " + ", ".join(shown))
-            lines.append(f"    {kind} -> {image_base + handler.handler_addr:#x} ({', '.join(details)})")
+            if not out.add(f"    {kind} -> {image_base + handler.handler_addr:#x} ({', '.join(details)})"):
+                break
+        out.more(len(block.handlers), "catch handlers", "    ")
+    out.more(len(info.try_blocks), "try blocks", "")
     if info.ip_to_state:
-        lines.append(f"{len(info.ip_to_state)} IP-to-state entries")
-        lines += [f"  {code(entry.ip)}: state {entry.state}" for entry in info.ip_to_state]
-    return lines
+        out.add(f"{len(info.ip_to_state)} IP-to-state entries")
+        for entry in info.ip_to_state[:MAX_DESCRIBED_ENTRIES]:
+            if not out.add(f"  {code(entry.ip)}: state {entry.state}"):
+                break
+        out.more(len(info.ip_to_state), "IP-to-state entries")
+    return out.done()
 
 
 def describe_cie(cie: CIE, data_addr: int = 0) -> list[str]:
@@ -227,19 +291,27 @@ def describe_lsda(lsda: LSDA, data_addr: int = 0) -> list[str]:
         f"  call sites {describe_encoding(lsda.call_site_encoding)}, types "
         + ("R_ARM_TARGET2 " + lsda.ttype_target2 if lsda.ttype_target2 else describe_encoding(lsda.ttype_encoding)),
     ]
-    for index, site in enumerate(lsda.call_sites):
+    out = _Lines(lines)
+    for index, site in enumerate(lsda.call_sites[:MAX_DESCRIBED_ENTRIES]):
         pad = f"landing pad {site.landing_pad_addr:#x}" if site.landing_pad_addr is not None else "no landing pad"
-        lines.append(f"  [{index}] {site.start_addr:#x}-{site.end_addr:#x} {pad}, action {site.action_idx}")
-        for action in lsda.actions_for(site):
+        if not out.add(f"  [{index}] {site.start_addr:#x}-{site.end_addr:#x} {pad}, action {site.action_idx}"):
+            break
+        actions = lsda.actions_for(site)
+        for action in actions[:MAX_DESCRIBED_ENTRIES]:
             if action.type_filter > 0:
                 value = lsda.type_entry(action.type_filter)
                 what = "catch (...)" if value == 0 else f"catch type {value:#x}" if value is not None else "catch ?"
             elif action.type_filter < 0:
-                allowed = ", ".join(f"{value:#x}" for value in lsda.spec_types(action.type_filter))
+                spec = lsda.spec_types(action.type_filter)
+                allowed = _joined([f"{value:#x}" for value in spec[:MAX_SPEC_SHOWN]], len(spec))
                 what = f"exception specification {action.type_filter}: throw({allowed})"
             else:
                 what = "cleanup"
-            lines.append(f"      filter {action.type_filter}: {what}")
+            if not out.add(f"      filter {action.type_filter}: {what}"):
+                break
+        out.more(len(actions), "actions", "      ")
+    out.more(len(lsda.call_sites), "call sites")
     if lsda.type_table:
-        lines.append("  type table: " + ", ".join(f"{index}={value:#x}" for index, value in enumerate(lsda.type_table, 1)))
-    return lines
+        shown = [f"{index}={value:#x}" for index, value in enumerate(lsda.type_table[:MAX_DESCRIBED_ENTRIES], 1)]
+        out.add("  type table: " + _joined(shown, len(lsda.type_table)))
+    return out.done()

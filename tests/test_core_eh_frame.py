@@ -603,11 +603,21 @@ def _shared_chain_lsda(call_sites: int, chain: int) -> bytes:
     return b"\xff\xff\x01" + encode_uleb128(len(table)) + table + actions
 
 
-def test_lsda_call_sites_sharing_a_long_chain_are_refused_quickly():
-    started = time.monotonic()
+def test_lsda_call_sites_sharing_a_long_chain_are_refused_quickly(monkeypatch):
+    walked: list[int] = []
+    action_chain = ehf._action_chain
+
+    def counting(by_offset, action_idx):
+        chain = action_chain(by_offset, action_idx)
+        walked.append(len(chain))
+        return chain
+
+    monkeypatch.setattr(ehf, "_action_chain", counting)
+    started = time.process_time()  # CPU time: other processes cannot stretch it, unlike a wall-clock bound
     with pytest.raises(ParseError, match=r"call sites reference more than 1048576 action records in total"):
         parse_lsda(_shared_chain_lsda(0x40000, 0x400), 0, EncodingContext())
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    assert time.process_time() - started < 30  # an algorithmic bound, not a benchmark
+    assert walked == [0x400]  # the shared chain is walked once, however many call sites start it
     fits = parse_lsda(_shared_chain_lsda(0x100, 0x400), 0, EncodingContext())  # 0x40000 references: within the limit
     assert len(fits.call_sites) == 0x100 and len(fits.actions_for(fits.call_sites[-1])) == 0x400
 
@@ -644,3 +654,81 @@ def test_large_legitimate_lsda_is_decoded():
     assert time.monotonic() - started < 30
     assert len(regions) == sites and lsda.type_table == [0x6000, 0]
     assert [h.kind for h in regions[-1].handlers] == ["catch", "catch_all"]
+
+
+# ------------------------------------------- overlapping records: copy budgets
+
+
+def _copied(cies: list[CIE], fdes: list[FDE]) -> tuple[int, int]:
+    """CFA bytes held by the distinct CIE objects (listed or used by an FDE), and by the FDEs."""
+    distinct = {id(cie): cie for cie in cies + [fde.cie for fde in fdes]}
+    return sum(len(cie.initial_instructions) for cie in distinct.values()), sum(len(fde.instructions) for fde in fdes)
+
+
+def test_overlapping_fake_cies_are_bounded():
+    from ef_hostile import overlapping_cie_eh_frame
+
+    data = overlapping_cie_eh_frame(0x10000)
+    parsed = parse_eh_frame_section(data, SECTION)
+    cie_bytes, fde_bytes = _copied(parsed.cies, parsed.fdes)
+    assert cie_bytes <= len(data) and fde_bytes <= len(data)  # unbounded, this was about len(data) ** 2 / 74
+    assert any("overlaps" in error.message for error in parsed.errors)
+    assert len(parsed.fdes) + len(parsed.errors) >= 0x10000 // 37 - 1  # every record is still visited
+    with pytest.raises(ParseError, match="overlaps"):
+        parse_eh_frame_section(data, SECTION, strict=True)
+
+
+def test_parse_fdes_shares_one_cie_and_a_copy_budget():
+    from ef_hostile import embedding_cie_eh_frame
+
+    data, offsets = embedding_cie_eh_frame(400)
+    assert parse_eh_frame_section(data, SECTION).fdes == []  # the linear scan sees one CIE
+    fdes, errors = ehf.parse_fdes(data, offsets, EncodingContext(data_addr=SECTION))
+    assert errors == [] and len(fdes) == 400
+    assert len({id(fde.cie) for fde in fdes}) == 1  # one CIE object: its CFA bytes are copied once
+    assert sum(_copied([], fdes)) <= 2 * len(data)
+    greedy, offsets = embedding_cie_eh_frame(400, greedy=True)  # and every FDE claims the rest of the section
+    fdes, errors = ehf.parse_fdes(greedy, offsets, EncodingContext(data_addr=SECTION))
+    assert len(fdes) == 1 and len(errors) == 399 and sum(_copied([], fdes)) <= 2 * len(greedy)
+    assert all("FDE overlaps FDEs already read" in exc.message for _, exc in errors)
+
+
+def test_parse_fdes_agrees_with_parse_fde():
+    data, _, _ = _cxx_section()
+    ctx = EncodingContext(data_addr=SECTION)
+    fdes, errors = ehf.parse_fdes(data, [0x20, 0x20, 0x58, 0x20], ctx)
+    assert errors == [] and fdes == [parse_fde(data, 0x20, ctx), parse_fde(data, 0x58, ctx)]  # 0x20 is read once
+    terminator = len(data) - 4
+    fdes, errors = ehf.parse_fdes(data, [0, terminator, 0x58, len(data) + 8], ctx)
+    assert [fde.offset for fde in fdes] == [0x58]
+    assert [(offset, exc.message) for offset, exc in errors[:2]] == [(0, "record is a CIE, not an FDE"),
+                                                                     (terminator, "terminator, not an FDE")]  # fmt: skip
+    assert errors[2][0] == len(data) + 8 and "outside" in errors[2][1].message
+    assert all(exc.__traceback__ is None for _, exc in errors)
+
+
+def test_parsing_stops_when_asked():
+    data, _, _ = _cxx_section()
+    stopped = parse_eh_frame_section(data, SECTION, should_stop=lambda: True)
+    assert stopped.cancelled and stopped.cies == [] and stopped.fdes == [] and not stopped.terminated
+    assert not parse_eh_frame_section(data, SECTION, should_stop=lambda: False).cancelled
+    assert ehf.parse_fdes(data, [0x20], EncodingContext(data_addr=SECTION), should_stop=lambda: True) == ([], [])
+    asked: list[int] = []
+    many = GCC_CIE * 3000
+
+    def stop_on_the_second_poll() -> bool:
+        asked.append(1)
+        return len(asked) > 1
+
+    partial = parse_eh_frame_section(many, 0, should_stop=stop_on_the_second_poll)
+    assert partial.cancelled and len(partial.cies) == ehf.STOP_POLL_EVERY and len(asked) == 2
+
+
+def test_failed_cies_are_cached_without_their_frames():
+    bad = record(b"\x00\x00\x00\x00\x02\x00\x01\x78\x10")
+    cache = ehf._CieCache(bad, CTX)
+    with pytest.raises(ParseError, match="bad CIE at 0x0: unsupported CIE version 2"):
+        cache.get(0)
+    assert cache.known[0].__traceback__ is None
+    with pytest.raises(ParseError, match="bad CIE"):
+        cache.get(0)  # answered from the cache

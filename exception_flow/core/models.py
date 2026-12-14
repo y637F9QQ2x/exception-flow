@@ -115,7 +115,8 @@ def _short_string(value: Any, what: str) -> str:
 def _items(value: Any, what: str, check: Callable[[Any, str], Any]) -> tuple[Any, ...]:
     if not isinstance(value, (list, tuple)) or len(value) > MAX_DETAIL_ITEMS:
         raise ParseError(f"{what} must be a short list")
-    return tuple(check(item, what) for item in value)
+    checked = tuple(check(item, what) for item in value)
+    return value if isinstance(value, tuple) else checked  # a shared tuple stays shared
 
 
 def _hex(value: int) -> str:
@@ -365,9 +366,9 @@ class TryRegion:
 def sort_regions(regions: Iterable[TryRegion]) -> list[TryRegion]:
     """Deterministic order with exact duplicates removed."""
     unique: dict[str, TryRegion] = {}
-    for region in regions:
+    for region in regions:  # each region is encoded once: the text is both the identity and the tie-breaker
         unique.setdefault(json.dumps(region.to_dict(), sort_keys=True), region)
-    return sorted(unique.values(), key=lambda region: (region.sort_key(), json.dumps(region.to_dict(), sort_keys=True)))
+    return [region for _, region in sorted(unique.items(), key=lambda item: (item[1].sort_key(), item[0]))]
 
 
 def regions_to_json(regions: Iterable[TryRegion]) -> str:

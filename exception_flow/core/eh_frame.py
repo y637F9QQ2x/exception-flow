@@ -21,7 +21,7 @@ import functools
 import struct
 import types
 from dataclasses import dataclass, field
-from typing import Sequence, Union
+from typing import Callable, Iterable, Sequence, Union
 
 from .errors import ParseError
 from .layout import Layout
@@ -65,6 +65,7 @@ __all__ = [
     "parse_eh_frame_hdr",
     "parse_eh_frame_section",
     "parse_fde",
+    "parse_fdes",
     "parse_lsda",
     "read_encoded",
 ]
@@ -119,6 +120,8 @@ MAX_SPEC_TOTAL = 0x10000
 """Most exception-specification entries read for one LSDA (specifications may overlap)."""
 MAX_LSDA_ACTION_WORK = 0x100000
 """Most action records the call sites of one LSDA may reference in total (call sites may share chains)."""
+STOP_POLL_EVERY = 1024
+"""Records (or listed offsets) between two calls of a ``should_stop`` callback."""
 
 _EXTENDED_LENGTH = 0xFFFFFFFF
 
@@ -354,6 +357,8 @@ class EhFrame:
     fdes: list[FDE]
     errors: list[RecordError]
     terminated: bool = False
+    cancelled: bool = False
+    """``should_stop`` ended the scan early: the lists hold the records read until then."""
 
 
 def _record_body(reader: ByteReader, ctx: EncodingContext) -> ByteReader | None:
@@ -444,12 +449,21 @@ def _parse_fde_body(body: ByteReader, cie: CIE, offset: int, ctx: EncodingContex
 
 
 class _CieCache:
-    """Per-parse CIE memo (keeps failures too, so bad CIEs are parsed once)."""
+    """Per-parse CIE memo (keeps failures too, so bad CIEs are parsed once) and its copy budgets.
+
+    A CIE pointer may name any earlier byte, so hostile records can overlap
+    and each claim the rest of the section.  Genuine records never overlap and
+    every CIE is parsed once, so the CIE bodies and the FDE bodies read through
+    one cache each total at most the section size: ``cie_budget`` and
+    ``fde_budget`` hold what is left, and a record larger than that is refused
+    before anything is copied.
+    """
 
     def __init__(self, data: BytesLike, ctx: EncodingContext) -> None:
         self.data = data
         self.ctx = ctx
         self.known: dict[int, CIE | ParseError] = {}
+        self.cie_budget = self.fde_budget = ByteReader(data).end
 
     def get(self, offset: int) -> CIE:
         entry = self.known.get(offset)
@@ -457,7 +471,7 @@ class _CieCache:
             try:
                 entry = self._parse(offset)
             except ParseError as exc:
-                entry = exc
+                entry = exc.with_traceback(None)  # cached failures must not keep their frames alive
             self.known[offset] = entry
         if isinstance(entry, ParseError):
             raise ParseError(f"bad CIE at {offset:#x}: {entry.message}", offset)
@@ -470,16 +484,26 @@ class _CieCache:
             raise ParseError("CIE pointer refers to a terminator", offset)
         if body.u32(self.ctx.big_endian) != 0:
             raise ParseError("CIE pointer refers to a record that is not a CIE", offset)
-        return _parse_cie_body(body, offset, self.ctx)
+        size = body.end - body.start
+        if size > self.cie_budget:
+            raise ParseError("CIE overlaps CIEs already read (more CIE bytes than the section holds)", offset)
+        cie = _parse_cie_body(body, offset, self.ctx)
+        self.cie_budget -= size
+        return cie
 
 
 def _fde_with_cache(body: ByteReader, offset: int, cache: _CieCache) -> FDE:
+    size = body.end - body.start
+    if size > cache.fde_budget:
+        raise ParseError("FDE overlaps FDEs already read (more FDE bytes than the section holds)", offset)
     pointer_position = body.tell()
     pointer = body.u32(cache.ctx.big_endian)
     cie_offset = pointer_position - pointer
     if cie_offset < 0:
         raise ParseError(f"CIE pointer {pointer:#x} points before the section", offset)
-    return _parse_fde_body(body, cache.get(cie_offset), offset, cache.ctx)
+    fde = _parse_fde_body(body, cache.get(cie_offset), offset, cache.ctx)
+    cache.fde_budget -= size
+    return fde
 
 
 def _context(
@@ -498,12 +522,15 @@ def parse_eh_frame_section(
     data_base: int | None = None,
     strict: bool = False,
     max_records: int = MAX_RECORDS,
+    should_stop: Callable[[], bool] | None = None,
 ) -> EhFrame:
     """Parse every record of an ``.eh_frame`` section whose first byte is at ``section_addr``.
 
     A malformed record is reported in ``errors`` and skipped (its length still
     locates the next record); with ``strict`` the first problem raises.  A
-    length that runs past the data ends the scan.
+    length that runs past the data ends the scan.  ``should_stop()`` is asked
+    every :data:`STOP_POLL_EVERY` records; when it returns true the scan ends
+    and the result is marked ``cancelled``.
     """
     ctx = _context(section_addr, address_size, big_endian, text_base, data_base)
     reader = ByteReader(data)
@@ -514,6 +541,8 @@ def parse_eh_frame_section(
     terminated = False
     count = 0
     while reader.remaining:
+        if should_stop is not None and count % STOP_POLL_EVERY == 0 and should_stop():
+            return EhFrame(cies, fdes, errors, terminated, cancelled=True)
         if count >= max_records:
             raise ParseError(f".eh_frame has more than {max_records} records", reader.tell())
         count += 1
@@ -570,15 +599,49 @@ def parse_cie(data: BytesLike, offset: int, ctx: EncodingContext) -> CIE:
     return _CieCache(data, ctx)._parse(offset)
 
 
-def parse_fde(data: BytesLike, offset: int, ctx: EncodingContext) -> FDE:
-    """Parse the FDE record at ``offset`` and the CIE it points to."""
+def _fde_at(data: BytesLike, offset: int, cache: _CieCache) -> FDE:
     reader = ByteReader(data, offset)
-    body = _record_body(reader, ctx)
+    body = _record_body(reader, cache.ctx)
     if body is None:
         raise ParseError("terminator, not an FDE", offset)
     if body.peek_bytes(4) == b"\x00\x00\x00\x00":
         raise ParseError("record is a CIE, not an FDE", offset)
-    return _fde_with_cache(body, offset, _CieCache(data, ctx))
+    return _fde_with_cache(body, offset, cache)
+
+
+def parse_fde(data: BytesLike, offset: int, ctx: EncodingContext) -> FDE:
+    """Parse the FDE record at ``offset`` and the CIE it points to."""
+    return _fde_at(data, offset, _CieCache(data, ctx))
+
+
+def parse_fdes(
+    data: BytesLike,
+    offsets: Iterable[int],
+    ctx: EncodingContext,
+    *,
+    should_stop: Callable[[], bool] | None = None,
+) -> tuple[list[FDE], list[tuple[int, ParseError]]]:
+    """Parse the FDE records at ``offsets`` (for example those an ``.eh_frame_hdr`` lists).
+
+    Returns the FDEs and ``(offset, error)`` for each offset that holds no
+    valid FDE, both in the order of ``offsets`` (a repeated offset is read
+    once).  All records share one CIE memo and its copy budgets, so FDEs that
+    use the same CIE share one :class:`CIE` and overlapping records cannot make
+    the work grow faster than the data.  ``should_stop()`` is asked every
+    :data:`STOP_POLL_EVERY` offsets; when it returns true the lists so far are
+    returned.
+    """
+    cache = _CieCache(data, ctx)
+    fdes: list[FDE] = []
+    errors: list[tuple[int, ParseError]] = []
+    for index, offset in enumerate(dict.fromkeys(offsets)):
+        if should_stop is not None and index % STOP_POLL_EVERY == 0 and should_stop():
+            break
+        try:
+            fdes.append(_fde_at(data, offset, cache))
+        except ParseError as exc:
+            errors.append((offset, exc.with_traceback(None)))
+    return fdes, errors
 
 
 # --------------------------------------------------------------------- LSDA

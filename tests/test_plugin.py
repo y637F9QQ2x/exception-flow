@@ -640,3 +640,43 @@ def test_export_default_name_splits_windows_paths(commands):
         bn.queue_answers("get_save_filename_input", None)
         assert commands[EXPORT]["action"](view) is None  # the dialog was cancelled
         assert bn.save_prompts[-1]["default_name"] == default, filename
+
+
+def test_parse_here_hands_its_progress_to_the_decoder(commands, monkeypatch):
+    seen: list[adapter.Progress | None] = []
+    describe_at = adapter.describe_at
+
+    def recording(bv, addr, kind, options=None, progress=None):
+        seen.append(progress)
+        return describe_at(bv, addr, kind, options, progress)
+
+    monkeypatch.setattr(adapter, "describe_at", recording)
+    view = ef_views.pe_x64_fh4()
+    command = commands[parse_command("MSVC FuncInfo4 (FH4)")]["action"]
+    task = command(view, B + 0x22074)
+    assert task.heading == f"FuncInfo4 at {B + 0x22074:#x}" and len(bn.reports) == 1
+    assert isinstance(seen[0], adapter.Progress) and not seen[0].cancelled
+    monkeypatch.setattr(bn.BackgroundTask, "cancelled", property(lambda self: True))  # Cancel pressed
+    task = command(view, B + 0x22074)
+    assert task.heading is None and len(bn.reports) == 1 and seen[1].cancelled  # the decoder saw the cancel
+    assert bn.log.find("warn", "decoding cancelled")
+
+
+def test_cancelled_metadata_of_a_hostile_unwind_table_shows_nothing(commands, monkeypatch):
+    from ef_hostile import shared_page_unwind_info
+
+    base = ef_views.MACHO_BASE
+    info = shared_page_unwind_info(61, 4096, lsdas=40)
+    memory = bytearray(0x10000) + info
+    view = bn.FakeBinaryView(bytes(memory), start=base, segments=[bn.FakeSegment(base, len(memory))], view_type="Mach-O",
+                             sections=[bn.FakeSection("__unwind_info", base + 0x10000, len(info))], arch=ef_views.X64,
+                             image_base=base)  # fmt: skip
+    function = view.define_function(base + 0x1000, base + 0x1100, "_listed_many_times")
+    task = commands[METADATA]["action"](view, function)
+    assert task.heading == f"Exception metadata of _listed_many_times @ {base + 0x1000:#x}"
+    assert "more LSDA index rows for this function were not decoded (limit)" in bn.reports[-1]["contents"]
+    shown = len(bn.reports)
+    monkeypatch.setattr(bn.BackgroundTask, "cancelled", property(lambda self: True))
+    task = commands[METADATA]["action"](view, function)
+    assert task.heading is None and len(bn.reports) == shown
+    assert bn.log.find("warn", "decoding cancelled")

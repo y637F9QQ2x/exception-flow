@@ -1326,3 +1326,216 @@ def test_names_with_line_breaks_stay_on_one_comment_line():
     assert tags and all(len(data.splitlines()) == 1 for _, _, data in tags)
     adapter.remove_annotations(view)
     assert view.comments == {B + 0x1203: "user note"}
+
+
+# ------------------------------------------------ hostile tables: bounded work
+
+
+def _overlapping_eh_frame_view(listed: int = 1000) -> bn.FakeBinaryView:
+    """An ELF whose 64 KiB .eh_frame chains fake CIEs through every FDE, and whose .eh_frame_hdr lists ``listed`` FDEs."""
+    from ef_hostile import overlapping_cie_eh_frame
+
+    base, frame_addr = 0x400000, 0x410000
+    frame = overlapping_cie_eh_frame(0x10000)
+    hdr_addr = frame_addr + len(frame)
+    fdes = [13 + 37 * index for index in range(2, 2 + listed)]  # the linear scan cannot parse these (overlapping CIEs)
+    hdr = eh_frame.build_eh_frame_hdr(frame_addr, [(0x1000 + offset, frame_addr + offset) for offset in fdes],
+                                      eh_frame.EncodingContext(data_addr=hdr_addr))  # fmt: skip
+    memory = bytearray(hdr_addr - base + len(hdr))
+    memory[frame_addr - base : frame_addr - base + len(frame)] = frame
+    memory[hdr_addr - base :] = hdr
+    sections = [bn.FakeSection(".eh_frame", frame_addr, len(frame)), bn.FakeSection(".eh_frame_hdr", hdr_addr, len(hdr))]
+    return bn.FakeBinaryView(bytes(memory), start=base, segments=[bn.FakeSegment(base, len(memory))], sections=sections,
+                             view_type="ELF", arch=ef_views.X64)  # fmt: skip
+
+
+def test_overlapping_eh_frame_records_are_refused_not_copied():
+    view = _overlapping_eh_frame_view()
+    result = adapter.collect(view)
+    assert not result.cancelled and result.stats["problems"] > 1000
+    assert any("CIE overlaps CIEs already read" in error for error in result.errors)
+    assert result.stats["FDEs from .eh_frame_hdr"] == 1  # the first listed FDE copies its fake CIE; the rest overlap it
+    cancelled = adapter.collect(_overlapping_eh_frame_view(), progress=adapter.Progress(None, lambda: True))
+    assert cancelled.cancelled and "FDEs" not in cancelled.stats and "LSDAs" not in cancelled.stats
+    asked: list[int] = []
+
+    def after_the_linear_scan() -> bool:  # the scan polls twice (records 0 and 1024), then the listed FDEs
+        asked.append(1)
+        return len(asked) > 2
+
+    late = adapter.collect(_overlapping_eh_frame_view(), progress=adapter.Progress(None, after_the_linear_scan))
+    assert late.cancelled and "FDEs from .eh_frame_hdr" not in late.stats and len(asked) == 4
+    lines = adapter.describe_function(view, view.define_function(0x1000 + 13 + 37 * 2, 0x1000 + 13 + 37 * 2 + 0x10))[1]
+    assert lines[0].startswith("FDE at ")  # Show Exception Metadata reads the same table through parse_fdes
+
+
+def test_collected_handlers_are_capped(monkeypatch):
+    assert adapter.MAX_COLLECTED_HANDLERS == 2_000_000
+    regions = [TryRegion(0x1000 + index, 0x1001 + index, [Handler(0x2000, "catch_all")] * 3, "dwarf-lsda") for index in range(10)]
+    monkeypatch.setattr(adapter, "MAX_COLLECTED_HANDLERS", 10)
+    capped = adapter.Recovery()
+    capped.add(regions[:2])
+    assert capped.handlers == 6 and not capped.full
+    capped.add(regions[2:5])
+    assert len(capped.regions) == 3 and capped.handlers == 9 and capped.full and capped.stats["regions dropped"] == 2
+    assert capped.notes == ["Only the first 10 handlers were collected; the rest were dropped."]
+    capped.add(regions[5:])
+    assert len(capped.regions) == 3 and capped.stats["regions dropped"] == 7 and len(capped.notes) == 1
+    spec = TryRegion(0x3000, 0x3004, [Handler(0x2000, "exception_spec", spec_types=("int", "long")),
+                                      Handler(0x2000, "catch", "int", continuations=(0x5000,))], "msvc-fh4")  # fmt: skip
+    assert adapter._handler_weight(spec) == 3 + 2
+    monkeypatch.setattr(adapter, "MAX_COLLECTED_HANDLERS", 3)
+    result = adapter.collect(ef_views.elf_x64())  # catch(int), catch(std::exception&), catch(...); then throw(int)
+    assert len(result.regions) == 1 and result.full and result.stats["regions dropped"] == 1
+    assert "Only the first 3 handlers were collected; the rest were dropped." in result.notes
+
+
+def _handler_heavy_elf(lsdas: int, sites: int = 64, chain: int = 256) -> bn.FakeBinaryView:
+    """An ELF with ``lsdas`` FDEs, each with its own LSDA: ``sites`` call sites sharing a chain of ``chain`` catches."""
+    base, text, frame_addr, tables = 0x400000, 0x401000, 0x402000, 0x404000
+    memory = bytearray(0x4000 + 0x400 * lsdas + 0x100)
+    call_sites = [eh_frame.CallSite(4 * index, 4, 0x200, 1) for index in range(sites)]
+    actions = [eh_frame.ActionRecord(2 * index, 1, 1, 2 * index + 2) for index in range(chain - 1)]
+    actions.append(eh_frame.ActionRecord(2 * chain - 2, 1, 0))
+    cie = eh_frame.CIE("zLR", 1, -8, 16, fde_encoding=0x1B, lsda_encoding=0x1B)
+    records: list[eh_frame.CIE | eh_frame.FDE] = [cie]
+    for index in range(lsdas):
+        function, address = text + 0x100 * index, tables + 0x400 * index
+        lsda = eh_frame.LSDA(0, 0, 0xFF, 0x03, 0x01, call_sites, actions, [0x405F00])
+        raw = eh_frame.build_lsda(lsda, eh_frame.EncodingContext(data_addr=address, func_base=function))
+        assert len(raw) <= 0x400
+        memory[address - base : address - base + len(raw)] = raw
+        records.append(eh_frame.FDE(cie, function, 0x100, address))
+    frame = eh_frame.build_eh_frame(records, frame_addr, terminator=True)
+    memory[frame_addr - base : frame_addr - base + len(frame)] = frame
+    sections = [bn.FakeSection(".text", text, 0x1000), bn.FakeSection(".eh_frame", frame_addr, len(frame)),
+                bn.FakeSection(".gcc_except_table", tables, 0x400 * lsdas)]  # fmt: skip
+    return bn.FakeBinaryView(bytes(memory), start=base, segments=[bn.FakeSegment(base, len(memory))], sections=sections,
+                             view_type="ELF", arch=ef_views.X64)  # fmt: skip
+
+
+def test_handlers_of_many_lsdas_are_capped_in_total(monkeypatch):
+    options = adapter.Options(analyse_code=False)
+    whole = adapter.collect(_handler_heavy_elf(2, sites=4, chain=8), options)
+    assert len(whole.regions) == 8 and not whole.full and whole.handlers == 64
+    monkeypatch.setattr(adapter, "MAX_COLLECTED_HANDLERS", 20000)
+    result = adapter.collect(_handler_heavy_elf(3), options)  # 3 LSDAs x 64 call sites x 256 handlers = 49152
+    assert result.full and result.handlers <= 20000 and result.stats["LSDAs"] == 2  # the third LSDA is not decoded
+    assert sum(adapter._handler_weight(region) for region in result.regions) == result.handlers == 64 * 256 + 14 * 256
+    assert "Only the first 20000 handlers were collected; the rest were dropped." in result.notes
+
+
+def _many_starts_pe(count: int, *, same_begin: bool) -> bn.FakeBinaryView:
+    """pe_x64_fh4 whose .pdata holds ``count`` entries using kat_cxx's unwind info (and so its FuncInfo4)."""
+    view = ef_views.pe_x64_fh4()
+    view._memory.extend(bytes(0x50000 - len(view._memory)))
+    view._segments.append(bn.FakeSegment(B + 0x30000, 0x20000))
+    begins = [FH4_KAT_CXX if same_begin else FH4_KAT_CXX + 0x10 * index for index in range(count)]
+    pdata = unwind_x64.build_pdata([unwind_x64.RuntimeFunction(begin, begin + 0x10, 0x22060) for begin in begins])
+    view.write(B + 0x30000, pdata)
+    view._sections[".pdata"] = bn.FakeSection(".pdata", B + 0x30000, len(pdata))
+    return view
+
+
+def test_parse_here_funcinfo4_used_by_many_functions_is_bounded():
+    view = _many_starts_pe(10000, same_begin=False)
+    title, lines = adapter.describe_at(view, B + 0x22074, "funcinfo4")
+    assert title == "FuncInfo4" and lines[0] == f"as used by the code at {B + FH4_KAT_CXX:#x}:"
+    assert sum(line.startswith("as used by the code at") for line in lines) == adapter.MAX_FH4_STARTS_DESCRIBED
+    shown = ", ".join(f"{B + FH4_KAT_CXX + 0x10 * index:#x}" for index in range(4, 4 + adapter.MAX_STARTS_LISTED))
+    assert lines[-1] == f"also used by the code at {shown} and {10000 - 4 - 64} more (not decoded: limit)"
+    assert len(lines) < 200
+    assert adapter.describe_at(view, B + 0x22074, "funcinfo4", progress=adapter.Progress(None, lambda: True)) == ("FuncInfo4", [])
+    asked: list[int] = []
+
+    def after_the_search() -> bool:  # 10000 entries: polled at 0, 2048, ..., 8192; then once more and per start
+        asked.append(1)
+        return len(asked) > 7
+
+    lines = adapter.describe_at(view, B + 0x22074, "funcinfo4", progress=adapter.Progress(None, after_the_search))[1]
+    assert sum(line.startswith("as used by the code at") for line in lines) == 1 and len(asked) == 8
+
+
+def test_function_metadata_report_is_bounded(monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_REPORT_LINES", 500)
+    view = _many_starts_pe(5000, same_begin=True)
+    function = view.get_function_at(B + FH4_KAT_CXX)
+    lines = adapter.describe_function(view, function)[1]
+    decoded = sum(line.startswith("RUNTIME_FUNCTION") for line in lines)
+    assert 0 < decoded < 5000 and len(lines) < 500 + 100
+    assert lines[-1] == f"... report truncated: {5000 - decoded} more structure(s) not decoded (limit)"
+    asked: list[int] = []
+
+    def soon() -> bool:
+        asked.append(1)
+        return len(asked) > 3
+
+    partial = adapter.describe_function(view, function, progress=adapter.Progress(None, soon))[1]
+    # polls: entry 0 (the every-2048 check, then its own), entry 1, entry 2 (cancelled), describe_function's check
+    assert sum(line.startswith("RUNTIME_FUNCTION") for line in partial) == 2 and len(asked) == 5
+
+
+def _macho_with_unwind_info(info: bytes) -> bn.FakeBinaryView:
+    """A Mach-O view whose __unwind_info is ``info``; LSDAs (zero bytes) live at 0x3000 + 0x40 * k."""
+    base = ef_views.MACHO_BASE
+    memory = bytearray(0x10000 + len(info))
+    memory[0x10000:] = info
+    segments = [bn.FakeSegment(base, 0x2000, executable=True), bn.FakeSegment(base + 0x2000, len(memory) - 0x2000)]
+    sections = [bn.FakeSection("__text", base + 0x1000, 0x1000), bn.FakeSection("__unwind_info", base + 0x10000, len(info)),
+                bn.FakeSection("__gcc_except_tab", base + 0x3000, 0x2000)]  # fmt: skip
+    view = bn.FakeBinaryView(bytes(memory), start=base, segments=segments, sections=sections, view_type="Mach-O",
+                             arch=ef_views.X64, image_base=base)  # fmt: skip
+    view.define_function(base + 0x1000, base + 0x1100, "_listed_many_times")
+    return view
+
+
+def test_metadata_of_a_function_listed_many_times_in_unwind_info(monkeypatch):
+    from ef_hostile import shared_page_unwind_info
+
+    view = _macho_with_unwind_info(shared_page_unwind_info(61, 4096, lsdas=40))
+    function = view.get_function_at(ef_views.MACHO_BASE + 0x1000)
+    decoded: list[int] = []
+    parse_lsda = eh_frame.parse_lsda
+    monkeypatch.setattr(eh_frame, "parse_lsda", lambda *args, **kwargs: (decoded.append(1), parse_lsda(*args, **kwargs))[1])
+    lines = adapter.describe_function(view, function)[1]
+    assert sum(line.startswith("__unwind_info entry") for line in lines) == 1  # not one per duplicate (250,000)
+    assert len(decoded) == adapter.MAX_FUNCTION_LSDAS
+    assert lines[-1] == f"... {40 - adapter.MAX_FUNCTION_LSDAS} more LSDA index rows for this function were not decoded (limit)"
+    result = adapter.collect(view)
+    assert result.stats["compact unwind entries"] == 1
+    decoded.clear()
+    asked: list[int] = []
+
+    def mid_way() -> bool:  # describe_function, the unwind_info parse and its check poll first; then each LSDA
+        asked.append(1)
+        return len(asked) > 5
+
+    partial = adapter.describe_function(view, function, progress=adapter.Progress(None, mid_way))[1]
+    assert len(decoded) == 2 and len(asked) == 7  # the third LSDA's poll cancels, then describe_function checks once
+    assert partial[0] == "" and partial[1].startswith("__unwind_info entry")
+    assert adapter.collect(view, progress=adapter.Progress(None, lambda: True)).cancelled
+
+
+def test_catch_blocks_belong_to_their_own_landing_pad(monkeypatch):
+    view = ef_views.elf_x64()
+    first, second = ef_views.FUNC + 0x30, ef_views.FUNC + 0x50
+    located = {first: {1: first + 8}, second: {1: second + 8}}
+    monkeypatch.setattr(adapter._CatchLocator, "locate", lambda self, filters, pad: dict(located.get(pad, {})))
+    sites = [eh_frame.CallSite(0x10, 0x8, 0x30, 1, ef_views.FUNC + 0x10, first),
+             eh_frame.CallSite(0x20, 0x8, 0x50, 1, ef_views.FUNC + 0x20, second)]  # fmt: skip
+    lsda = eh_frame.LSDA(0, 0, 0xFF, 0x9B, 0x01, sites, [eh_frame.ActionRecord(0, 1, 0)], [ef_views.SLOT_INT])
+    result = adapter.Recovery()
+    locator = adapter._CatchLocator(view, True)
+    adapter._lsda_regions(view, lsda, ef_views.FUNC, adapter.Options(), result, lambda value, indirect: "int", locator,
+                          "dwarf-lsda", None)  # fmt: skip
+    assert result.stats["catch blocks located"] == 2
+    assert [(h.addr, h.landing_pad) for r in result.regions for h in r.handlers] == [(first + 8, first), (second + 8, second)]
+    lines = adapter._comment_lines(result.regions)
+    assert lines[first + 8] == ["catch (int) for 0x401140-0x401148"] and lines[second + 8] == ["catch (int) for 0x401150-0x401158"]
+    plan = adapter._code_ref_plan(view, result.regions)
+    assert [(source, target) for _, source, target in plan] == [(ef_views.FUNC + 0x10, first + 8), (ef_views.FUNC + 0x20, second + 8)]
+    located[first] = {1: first}  # the first pad is its own catch block: it keeps it
+    result = adapter.Recovery()
+    adapter._lsda_regions(view, lsda, ef_views.FUNC, adapter.Options(), result, lambda value, indirect: "int", locator,
+                          "dwarf-lsda", None)  # fmt: skip
+    assert [(h.addr, h.landing_pad) for r in result.regions for h in r.handlers] == [(first, None), (second + 8, second)]

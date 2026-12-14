@@ -7,6 +7,7 @@ import struct
 
 import pytest
 
+from ef_hostile import aliased_fh3, aliased_fh4
 from ef_vectors import FH3_CHUNKS, FH3_CATCH4, FH3_KAT_CXX, FH4_CHUNKS, FH4_KAT_CXX, IMAGE_BASE_X86, X86_CHUNKS, sparse_image
 from exception_flow.core.cxx_eh import (
     EH_MAGIC_NUMBER1,
@@ -195,6 +196,68 @@ def test_fh3_record_budget_stops_aliased_tables():
     assert len(parse_funcinfo(small, 0, base=BASE).try_blocks) == 2
     with pytest.raises(ParseError, match="more records"):
         parse_funcinfo(small, 0, base=BASE, max_records=5000)
+
+
+def test_fh3_aliased_type_names_are_shared():
+    import tracemalloc
+
+    image, _ = aliased_fh3(4, 0x1000, x64=True)  # 4 x 4096 handlers, every one naming one 4096-character type
+    tracemalloc.start()
+    try:
+        info = parse_funcinfo(image, 0, x64=True)
+        current, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    handlers = [handler for block in info.try_blocks for handler in block.handlers]
+    assert len(handlers) == 0x4000 and handlers[0].type_rtti_name == "A" * 0x1000
+    assert len({id(handler.type_rtti_name) for handler in handlers}) == 1  # one string, not 16384 copies (64 MiB)
+    assert current < 8 * 1024 * 1024
+
+
+def test_fh3_catch_limit_stops_the_aliased_trigger(monkeypatch):
+    import time
+
+    from exception_flow.core import cxx_eh
+
+    image, _ = aliased_fh3(511, 0x1000, x64=True)  # about 96 KB that used to decode 2,093,056 handlers
+    assert len(image) < 100_000
+    decoded: list[int] = []
+    type_name = cxx_eh._type_name
+    monkeypatch.setattr(cxx_eh, "_type_name", lambda *args: (decoded.append(1), type_name(*args))[1])
+    started = time.process_time()
+    with pytest.raises(ParseError, match="more records than the limit"):
+        parse_funcinfo(image, 0, x64=True)
+    assert time.process_time() - started < 30  # an algorithmic bound, not a benchmark
+    assert decoded == [1]  # the shared TypeDescriptor is decoded once
+    with pytest.raises(ParseError, match="more records than the limit"):
+        parse_funcinfo(aliased_fh3(2, 0x1000, x64=True)[0], 0, x64=True, max_catches=0x1FFF)
+
+
+def test_fh3_x86_and_fh4_aliased_type_names_are_shared():
+    image, base = aliased_fh3(4, 0x1000, x64=False)
+    info = parse_funcinfo(image, 0, base=base)
+    handlers = [handler for block in info.try_blocks for handler in block.handlers]
+    assert len(handlers) == 0x4000 and len({id(handler.type_rtti_name) for handler in handlers}) == 1
+    with pytest.raises(ParseError, match="more records than the limit"):
+        parse_funcinfo(aliased_fh3(5, 0x1000, x64=False)[0], 0, base=base)
+    info4 = parse_funcinfo4(aliased_fh4(4, 0x1000), 0)
+    handlers = [handler for block in info4.try_blocks for handler in block.handlers]
+    assert len(handlers) == 0x4000 and handlers[-1].type_rtti_name == "A" * 0x1000
+    assert len({id(handler.type_rtti_name) for handler in handlers}) == 1
+    with pytest.raises(ParseError, match="more records than the limit"):
+        parse_funcinfo4(aliased_fh4(5, 0x1000), 0)
+
+
+def test_type_name_byte_budget():
+    image, _ = aliased_fh3(1, 64, x64=True, name=b"B" * 200, step=1)  # 64 distinct, overlapping names
+    info = parse_funcinfo(image, 0, x64=True)
+    names = [handler.type_rtti_name for handler in info.try_blocks[0].handlers]
+    assert names[0] == "B" * 200 and names[63] == "B" * 137 and len(set(names)) == 64
+    with pytest.raises(ParseError, match="FuncInfo type names exceed the limit"):
+        parse_funcinfo(image, 0, x64=True, max_name_bytes=1000)
+    with pytest.raises(ParseError, match="FuncInfo type names exceed the limit"):
+        parse_funcinfo4(aliased_fh4(1, 4, name=b"C" * 300), 0, max_name_bytes=300)
+    assert parse_funcinfo4(aliased_fh4(1, 4, name=b"C" * 300), 0, max_name_bytes=301).try_blocks[0].handlers[0].type_rtti_name
 
 
 # ------------------------------------------------------------------- FH3 x64

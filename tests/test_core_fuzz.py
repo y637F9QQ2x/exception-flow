@@ -501,3 +501,118 @@ def test_fuzz_flow_analyses():
         return runs, flow.locate_catch_blocks(pads, 0, "rdx", {0, 1, 2}, lambda a: a == 0xBEEF)
 
     fuzz(analyse, [bytes(range(64))], raw_limit=96)
+
+
+# ------------------------------------------------ amplification invariants
+
+
+def _copied_bytes(cies: list[eh_frame.CIE], fdes: list[eh_frame.FDE]) -> int:
+    """CFA bytes held by the distinct CIE objects (listed or used by an FDE) plus those of the FDEs."""
+    distinct = {id(cie): cie for cie in cies + [fde.cie for fde in fdes]}
+    return sum(len(cie.initial_instructions) for cie in distinct.values()) + sum(len(fde.instructions) for fde in fdes)
+
+
+def test_fuzz_eh_frame_section_copies_are_bounded():
+    from ef_hostile import overlapping_cie_eh_frame
+
+    def parse(data: bytes) -> Any:
+        parsed = eh_frame.parse_eh_frame_section(data, 0x2000)
+        assert _copied_bytes(parsed.cies, parsed.fdes) <= 2 * len(data)
+        return parsed
+
+    outcomes = fuzz(parse, [_eh_frame_seed(), overlapping_cie_eh_frame(0x300)], rng_seed=56)
+    assert outcomes["ok"]
+
+
+def test_fuzz_parse_fdes():
+    from ef_hostile import embedding_cie_eh_frame
+
+    ctx = eh_frame.EncodingContext(data_addr=0x2000)
+
+    def parse(data: bytes) -> Any:
+        fdes, errors = eh_frame.parse_fdes(data, range(len(data)), ctx)  # every offset of the data
+        assert _copied_bytes([], fdes) <= 2 * len(data) and len(fdes) + len(errors) == len(data)
+        return fdes, [(offset, str(exc)) for offset, exc in errors]
+
+    seeds = [_eh_frame_seed(), embedding_cie_eh_frame(6)[0], embedding_cie_eh_frame(6, greedy=True)[0]]
+    outcomes = fuzz(parse, seeds, rng_seed=57)
+    assert outcomes["ok"]
+
+
+def _aliased_seeds() -> tuple[bytes, bytes, bytes]:
+    from ef_hostile import aliased_fh3, aliased_fh4
+
+    name = b".?AV" + b"x" * 60 + b"@@"
+    return (bytes(aliased_fh3(3, 6, x64=True, name=name, adjectives=9)[0]),
+            bytes(aliased_fh3(3, 6, x64=False, name=name, step=1)[0]), aliased_fh4(3, 6, name=name))  # fmt: skip
+
+
+def test_fuzz_aliased_funcinfo_tables():
+    fh3_x64, fh3_x86, fh4 = _aliased_seeds()
+    outcomes = fuzz(lambda d: cxx_eh.parse_funcinfo(d, 0, x64=True, max_catches=64, max_name_bytes=4096), [fh3_x64],
+                    rng_seed=58)  # fmt: skip
+    assert outcomes["ok"] and outcomes["error"]
+    outcomes = fuzz(lambda d: cxx_eh.parse_funcinfo(d, 0, base=0x400000, max_catches=64), [fh3_x86], rng_seed=59)
+    assert outcomes["ok"] and outcomes["error"]
+    outcomes = fuzz(lambda d: cxx_eh.parse_funcinfo4(d, 0, max_catches=64, max_name_bytes=4096), [fh4], rng_seed=60)
+    assert outcomes["ok"] and outcomes["error"]
+
+
+def test_fuzz_funcinfo_regions_hold_a_bounded_number_of_handlers(monkeypatch):
+    from ef_hostile import aliased_fh3
+
+    monkeypatch.setattr(recover, "MAX_FUNCINFO_HANDLER_REFS", 96)
+    seed = bytes(aliased_fh3(2, 8, x64=True, name=b".H", ip_rows=8)[0])
+
+    def pipeline(data: bytes) -> Any:
+        info = cxx_eh.parse_funcinfo(data, 0, x64=True)
+        regions = recover.regions_from_funcinfo(info, image_base=0x140000000, chunk_end=lambda ip: ip + 0x10)
+        assert sum(len(region.handlers) for region in regions) <= 96
+        return models.regions_to_json(regions)
+
+    assert len(models.regions_from_json(pipeline(seed))) == 8  # 2 blocks x 4 runs of 8 handlers
+    outcomes = fuzz(pipeline, [seed], rng_seed=61)
+    assert outcomes["ok"] and outcomes["error"]
+
+
+def test_fuzz_compact_unwind_shared_pages():
+    from exception_flow.core import compact_unwind
+
+    from ef_hostile import shared_array_unwind_info, shared_page_unwind_info
+
+    seeds = [shared_page_unwind_info(3, 8, lsdas=2), shared_page_unwind_info(2, 2, encodings=8),
+             shared_array_unwind_info(3, entries=False, words=16), shared_array_unwind_info(3, entries=True, words=16)]  # fmt: skip
+
+    def parse(data: bytes) -> Any:
+        info = compact_unwind.parse_unwind_info(data)
+        offsets = [entry.function_offset for entry in info.entries]
+        assert len(offsets) <= len(data) // 4 and offsets == sorted(set(offsets))  # unique, increasing
+        return info
+
+    outcomes = fuzz(parse, seeds, rng_seed=62)
+    assert outcomes["ok"] and outcomes["error"]
+
+
+def _spec_lsda_seed() -> bytes:
+    """32 call sites sharing a chain of 16 exception specifications that each allow 64 types."""
+    sites = [eh_frame.CallSite(4 * index, 4, 0x40, 1) for index in range(32)]
+    actions = [eh_frame.ActionRecord(2 * index, -1, 1, 2 * index + 2) for index in range(15)] + [eh_frame.ActionRecord(30, -1, 0)]
+    types = [0x7000 + 0x10 * index for index in range(64)]
+    lsda = eh_frame.LSDA(0, 0, 0xFF, 0x03, 0x01, sites, actions, types, [(-1, list(range(1, 65)))])
+    return eh_frame.build_lsda(lsda, eh_frame.EncodingContext(func_base=0x1000))
+
+
+def test_fuzz_lsda_handler_budget_counts_specifications():
+    ctx = eh_frame.EncodingContext(func_base=0x1000)
+    seed = _spec_lsda_seed()
+
+    def pipeline(data: bytes) -> Any:
+        lsda = eh_frame.parse_lsda(data, 0, ctx)
+        regions = recover.regions_from_lsda(lsda, include_cleanups=True, max_handlers=4096)
+        charged = sum(1 + len(handler.spec_types) for region in regions for handler in region.handlers)
+        assert charged <= 4096
+        return models.regions_to_json(regions)
+
+    assert len(models.regions_from_json(pipeline(seed))) == 3  # 16 x (1 + 64) per call site: three fit in 4096
+    outcomes = fuzz(pipeline, [seed], rng_seed=63)
+    assert outcomes["ok"] and outcomes["error"]

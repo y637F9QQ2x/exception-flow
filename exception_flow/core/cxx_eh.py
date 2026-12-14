@@ -108,6 +108,10 @@ MAX_SEGMENTS = 0x1000
 MAX_TYPE_NAME = 0x1000
 MAX_TOTAL_RECORDS = 0x200000
 """Upper bound on all records decoded for one FuncInfo (tables may share storage)."""
+MAX_TOTAL_CATCHES = 0x4000
+"""Upper bound on all catch handlers decoded for one FuncInfo; try blocks may share one handler array."""
+MAX_TYPE_NAME_BYTES = 0x1000000
+"""Upper bound on the distinct type-name text decoded for one FuncInfo (16 MiB)."""
 
 _FH4_MAX_MARKER_ONES = 4
 """Four low one bits in the first byte announce a plain 32-bit value."""
@@ -258,6 +262,34 @@ def _type_name(data: BytesLike, type_addr: int, base: int, x64: bool) -> str | N
     return raw.decode("utf-8", "replace")
 
 
+class _TypeNames:
+    """The type names of one parse: each TypeDescriptor is decoded once, and the text decoded in all is capped.
+
+    Handlers that share a TypeDescriptor share one ``str``; descriptors at
+    distinct (possibly overlapping) addresses are charged to ``left``.
+    """
+
+    __slots__ = ("data", "base", "x64", "cache", "left")
+
+    def __init__(self, data: BytesLike, base: int, x64: bool, limit: int) -> None:
+        self.data = data
+        self.base = base
+        self.x64 = x64
+        self.cache: dict[int, str | None] = {}
+        self.left = limit
+
+    def get(self, type_addr: int) -> str | None:
+        if type_addr in self.cache:
+            return self.cache[type_addr]
+        name = _type_name(self.data, type_addr, self.base, self.x64)
+        if name is not None:
+            self.left -= len(name) + 1
+            if self.left < 0:
+                raise ParseError("FuncInfo type names exceed the limit", None)
+        self.cache[type_addr] = name
+        return name
+
+
 # ------------------------------------------------------------------ FuncInfo
 
 
@@ -277,8 +309,15 @@ def parse_funcinfo(
     x64: bool = False,
     base: int = 0,
     max_records: int = MAX_TOTAL_RECORDS,
+    max_catches: int = MAX_TOTAL_CATCHES,
+    max_name_bytes: int = MAX_TYPE_NAME_BYTES,
 ) -> FuncInfo:
-    """Decode a ``__CxxFrameHandler3`` FuncInfo and the tables it points to."""
+    """Decode a ``__CxxFrameHandler3`` FuncInfo and the tables it points to.
+
+    At most ``max_records`` records, ``max_catches`` catch handlers and
+    ``max_name_bytes`` of distinct type-name text are decoded (try blocks may
+    share their handler arrays); handlers naming one TypeDescriptor share its name.
+    """
     reader = ByteReader(data, offset)
     raw_magic = reader.u32()
     magic = raw_magic & _MAGIC_MASK
@@ -296,6 +335,8 @@ def parse_funcinfo(
     size = reader.tell() - offset
     budget = _Budget(max_records)
     budget.take(max_state + n_try + n_ip, offset)
+    catches = _Budget(max_catches)
+    names = _TypeNames(data, base, x64, max_name_bytes)
 
     unwind_map: list[UnwindMapEntry] = []
     if max_state:
@@ -317,6 +358,7 @@ def parse_funcinfo(
             if not 0 <= low <= high <= catch_high < max_state:
                 raise ParseError(f"try block {index} has invalid states {low}/{high}/{catch_high}", position)
             budget.take(n_catches, position)
+            catches.take(n_catches, position)
             handlers: list[HandlerType] = []
             if n_catches:
                 entry_size = 20 if x64 else 16
@@ -327,7 +369,7 @@ def parse_funcinfo(
                     handlers.append(
                         HandlerType(
                             adjectives,
-                            _type_name(data, type_addr, base, x64),
+                            names.get(type_addr),
                             catch_obj,
                             handler,
                             type_addr=type_addr,
@@ -441,11 +483,12 @@ def _fh4_unwind_map(data: BytesLike, rva: int, base: int, budget: _Budget) -> li
 
 
 def _fh4_handlers(
-    data: BytesLike, rva: int, base: int, function_start: int, budget: _Budget
+    data: BytesLike, rva: int, base: int, function_start: int, budget: _Budget, catches: _Budget, names: _TypeNames
 ) -> list[HandlerType]:
     reader = _reader_at(data, rva, base, "handler map")
     count = _check_count(read_fh4_uint(reader), MAX_CATCHES, "catch", reader.tell())
     budget.take(count, reader.tell())
+    catches.take(count, reader.tell())
     handlers = []
     for _ in range(count):
         header = reader.u8()
@@ -462,7 +505,7 @@ def _fh4_handlers(
         handlers.append(
             HandlerType(
                 adjectives,
-                _type_name(data, type_addr, base, True),
+                names.get(type_addr),
                 catch_obj,
                 handler,
                 type_addr=type_addr,
@@ -474,7 +517,14 @@ def _fh4_handlers(
 
 
 def _fh4_try_blocks(
-    data: BytesLike, rva: int, base: int, function_start: int, max_state: int, budget: _Budget
+    data: BytesLike,
+    rva: int,
+    base: int,
+    function_start: int,
+    max_state: int,
+    budget: _Budget,
+    catches: _Budget,
+    names: _TypeNames,
 ) -> list[TryBlockMap]:
     reader = _reader_at(data, rva, base, "try block map")
     count = _check_count(read_fh4_uint(reader), MAX_TRY_BLOCKS, "try block", reader.tell())
@@ -486,7 +536,7 @@ def _fh4_try_blocks(
         handler_rva = reader.s32()
         if not low <= high <= catch_high < max_state:
             raise ParseError(f"try block {index} has invalid states {low}/{high}/{catch_high}", position)
-        handlers = _fh4_handlers(data, handler_rva, base, function_start, budget) if handler_rva else []
+        handlers = _fh4_handlers(data, handler_rva, base, function_start, budget, catches, names) if handler_rva else []
         blocks.append(TryBlockMap(low, high, catch_high, handlers, handler_rva))
     return blocks
 
@@ -514,13 +564,15 @@ def parse_funcinfo4(
     base: int = 0,
     function_start: int = 0,
     max_records: int = MAX_TOTAL_RECORDS,
+    max_catches: int = MAX_TOTAL_CATCHES,
+    max_name_bytes: int = MAX_TYPE_NAME_BYTES,
 ) -> FuncInfo:
     """Decode a compressed ``__CxxFrameHandler4`` FuncInfo4 and its tables.
 
     ``function_start`` is the RVA of the function (or code segment) the
     metadata belongs to: IP-to-state entries and function-relative
     continuation addresses are relative to it, and it selects the entry of a
-    separated-code segment table.
+    separated-code segment table.  The limits are those of :func:`parse_funcinfo`.
     """
     reader = ByteReader(data, offset)
     header = reader.u8()
@@ -554,7 +606,10 @@ def parse_funcinfo4(
     size = reader.tell() - offset
 
     unwind_map = _fh4_unwind_map(data, unwind_rva, base, budget) if unwind_rva else []
-    try_blocks = _fh4_try_blocks(data, try_rva, base, function_start, len(unwind_map), budget) if try_rva else []
+    catches = _Budget(max_catches)
+    names = _TypeNames(data, base, True, max_name_bytes)
+    try_blocks = (_fh4_try_blocks(data, try_rva, base, function_start, len(unwind_map), budget, catches, names)
+                  if try_rva else [])  # fmt: skip
     ip_to_state = _fh4_ip_map(data, ip_rva, base, function_start, budget) if ip_rva else []
     return FuncInfo(
         version=4,
