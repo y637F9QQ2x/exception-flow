@@ -22,7 +22,7 @@ them.  Two kinds of evidence identify them anyway:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Sequence
+from typing import Callable, Iterable, Sequence
 
 from .cxx_eh import parse_funcinfo, parse_funcinfo4
 from .eh_frame import EncodingContext, parse_lsda
@@ -43,6 +43,7 @@ __all__ = [
 
 INFERABLE_KINDS = ("cxx3", "cxx4", "seh", "gnu-seh")
 MAX_SAMPLES = 32
+MAX_CODE_CHECKS = 4096  # distinct addresses of one table checked with is_code (sampled evenly beyond)
 _MAX_GS_COOKIE_OFFSET = 0x100000
 
 
@@ -66,6 +67,19 @@ class Inference:
 
 Owner = Callable[[int], "int | None"]
 IsCode = Callable[[int], bool]
+
+
+def _all_code(addresses: Iterable[int], is_code: IsCode) -> bool:
+    """Whether ``is_code`` holds for the addresses, checking at most :data:`MAX_CODE_CHECKS` distinct ones.
+
+    A table can list a million entries; each check may be a Binary Ninja
+    lookup, so a long list is sampled evenly (its first entry always).
+    """
+    distinct = list(dict.fromkeys(addresses))
+    if len(distinct) > MAX_CODE_CHECKS:
+        step = len(distinct) / MAX_CODE_CHECKS
+        distinct = [distinct[int(index * step)] for index in range(MAX_CODE_CHECKS)]
+    return all(is_code(address) for address in distinct)
 
 
 def _inside(owner: Owner, rva: int, use: HandlerUse) -> bool:
@@ -97,17 +111,17 @@ def _cxx4(image: BytesLike, use: HandlerUse, owner: Owner, is_code: IsCode) -> b
         return False
     if not all(_inside(owner, entry.ip, use) for entry in info.ip_to_state):
         return False
-    if any(not is_code(h.handler_addr) for block in info.try_blocks for h in block.handlers):
+    if not _all_code((h.handler_addr for block in info.try_blocks for h in block.handlers), is_code):
         return False
-    return all(is_code(entry.action) for entry in info.unwind_map if entry.action)
+    return _all_code((entry.action for entry in info.unwind_map if entry.action), is_code)
 
 
 def _cxx3(image: BytesLike, use: HandlerUse, owner: Owner, is_code: IsCode) -> bool:
     info_rva = ByteReader(image, use.handler_data).u32()
     info = parse_funcinfo(image, info_rva, x64=True)
-    if not all(is_code(entry.ip) for entry in info.ip_to_state):
+    if not _all_code((entry.ip for entry in info.ip_to_state), is_code):
         return False
-    return all(is_code(h.handler_addr) for block in info.try_blocks for h in block.handlers)
+    return _all_code((h.handler_addr for block in info.try_blocks for h in block.handlers), is_code)
 
 
 def _gnu_seh(image: BytesLike, use: HandlerUse, owner: Owner, is_code: IsCode) -> bool:
@@ -125,15 +139,42 @@ def _gnu_seh(image: BytesLike, use: HandlerUse, owner: Owner, is_code: IsCode) -
 _CHECKS = (("cxx3", _cxx3), ("cxx4", _cxx4), ("seh", _seh), ("gnu-seh", _gnu_seh))
 
 
-def plausible_kinds(image: BytesLike, use: HandlerUse, *, owner: Owner, is_code: IsCode) -> set[str]:
-    """The table kinds that ``use``'s handler data can be read as, consistently with its function."""
+def _memo_key(kind: str, image: BytesLike, use: HandlerUse) -> tuple[str, int] | None:
+    """A key under which ``kind``'s verdict holds for every use, or ``None`` when it depends on the use.
+
+    The FH3 check reads only the ``FuncInfo`` the handler data points at, so
+    functions sharing one ``FuncInfo`` share its verdict.
+    """
+    if kind != "cxx3":
+        return None
+    try:
+        return kind, ByteReader(image, use.handler_data).u32()
+    except ParseError:
+        return None
+
+
+def plausible_kinds(
+    image: BytesLike, use: HandlerUse, *, owner: Owner, is_code: IsCode, memo: dict[tuple[str, int], bool] | None = None
+) -> set[str]:
+    """The table kinds that ``use``'s handler data can be read as, consistently with its function.
+
+    ``memo`` (shared across the uses of one routine) keeps the verdicts that do
+    not depend on the use, so a table shared by many functions is checked once.
+    """
     kinds = set()
     for kind, check in _CHECKS:
-        try:
-            if check(image, use, owner, is_code):
-                kinds.add(kind)
-        except ParseError:
-            continue
+        key = _memo_key(kind, image, use) if memo is not None else None
+        if memo is not None and key is not None and key in memo:
+            plausible = memo[key]
+        else:
+            try:
+                plausible = check(image, use, owner, is_code)
+            except ParseError:
+                plausible = False
+            if memo is not None and key is not None:
+                memo[key] = plausible
+        if plausible:
+            kinds.add(kind)
     return kinds
 
 
@@ -181,6 +222,7 @@ def infer_handler_kind(
     is_code: IsCode,
     max_samples: int = MAX_SAMPLES,
     gs_code: bool = False,
+    cancelled: Callable[[], bool] | None = None,
 ) -> Inference:
     """The kind of table a handler routine reads, from the functions that register it.
 
@@ -189,12 +231,16 @@ def infer_handler_kind(
     tie.  When no table kind fits, the routine's code has the shape of
     ``__GSHandlerCheck`` (``gs_code``, see :func:`looks_like_gs_handler_check`)
     and every handler-data word looks like a ``/GS`` cookie offset, the
-    routine is ``__GSHandlerCheck`` (``"gs"``).
+    routine is ``__GSHandlerCheck`` (``"gs"``).  ``cancelled()`` is asked
+    before each sample; when it returns true the result is ``"unknown"``.
     """
     sample = _samples(uses, max_samples)
     votes = {kind: 0 for kind in INFERABLE_KINDS}
-    for use in sample:
-        for kind in plausible_kinds(image, use, owner=owner, is_code=is_code):
+    memo: dict[tuple[str, int], bool] = {}
+    for index, use in enumerate(sample):
+        if cancelled is not None and cancelled():
+            return Inference("unknown", votes, index)
+        for kind in plausible_kinds(image, use, owner=owner, is_code=is_code, memo=memo):
             votes[kind] += 1
     if not sample:
         return Inference("unknown", votes, 0)

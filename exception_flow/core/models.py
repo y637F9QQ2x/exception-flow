@@ -8,6 +8,7 @@ are still accepted.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import types
 from dataclasses import dataclass, field
@@ -363,12 +364,34 @@ class TryRegion:
         )
 
 
+def _encoded(region: TryRegion) -> str:
+    return json.dumps(region.to_dict(), sort_keys=True)
+
+
 def sort_regions(regions: Iterable[TryRegion]) -> list[TryRegion]:
-    """Deterministic order with exact duplicates removed."""
-    unique: dict[str, TryRegion] = {}
-    for region in regions:  # each region is encoded once: the text is both the identity and the tie-breaker
-        unique.setdefault(json.dumps(region.to_dict(), sort_keys=True), region)
-    return [region for _, region in sorted(unique.items(), key=lambda item: (item[1].sort_key(), item[0]))]
+    """Deterministic order with exact duplicates removed.
+
+    Regions are ordered by :meth:`TryRegion.sort_key`, then by their JSON
+    text.  The identity kept for each region is a digest of that text, not
+    the text: regions that repeat thousands of long type names would
+    otherwise each hold a copy of all of them.
+    """
+    unique: dict[bytes, TryRegion] = {}
+    for region in regions:
+        unique.setdefault(hashlib.sha256(_encoded(region).encode("utf-8")).digest(), region)
+    keyed = sorted(((region.sort_key(), region) for region in unique.values()), key=lambda item: item[0])
+    ordered: list[TryRegion] = []
+    index = 0
+    while index < len(keyed):
+        end = index + 1
+        while end < len(keyed) and keyed[end][0] == keyed[index][0]:
+            end += 1
+        group = [region for _, region in keyed[index:end]]
+        if len(group) > 1:  # equal sort keys (rare): the JSON text breaks the tie, as it always has
+            group.sort(key=_encoded)
+        ordered += group
+        index = end
+    return ordered
 
 
 def regions_to_json(regions: Iterable[TryRegion]) -> str:

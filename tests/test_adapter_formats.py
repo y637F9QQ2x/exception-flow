@@ -1539,3 +1539,96 @@ def test_catch_blocks_belong_to_their_own_landing_pad(monkeypatch):
     adapter._lsda_regions(view, lsda, ef_views.FUNC, adapter.Options(), result, lambda value, indirect: "int", locator,
                           "dwarf-lsda", None)  # fmt: skip
     assert [(h.addr, h.landing_pad) for r in result.regions for h in r.handlers] == [(first, None), (second + 8, second)]
+
+
+def test_comment_lines_of_regions_sharing_one_handler_are_linear(monkeypatch):
+    """Many regions sharing one landing pad: deduplicating their comment lines must not compare every pair."""
+    compares = [0]
+
+    class Counted(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            compares[0] += 1
+            return str.__eq__(self, other)
+
+    real = adapter._one_line
+    monkeypatch.setattr(adapter, "_one_line", lambda text: Counted(real(text)))
+    count = 2000
+    pad = 0x500000
+    regions = [TryRegion(0x401000 + 4 * i, 0x401004 + 4 * i, [Handler(pad + 8, "catch", "int", landing_pad=pad)], "dwarf-lsda", 0x401000)
+               for i in range(count)]  # fmt: skip
+    regions.append(regions[0])  # a repeated region adds no line
+    lines = adapter._comment_lines(regions)
+    assert compares[0] < 10 * count  # the old list scan made about count * count / 2 comparisons
+    assert len(lines[pad + 8]) == count and len(lines[pad]) == count
+    assert lines[pad + 8][0] == "catch (int) for 0x401000-0x401004" and lines[pad][-1] == f"landing pad for {0x401000 + 4 * (count - 1):#x}-{0x401004 + 4 * (count - 1):#x}"
+    assert adapter._comment_addresses(regions) == set(lines)
+    seh = [TryRegion(0x1000, 0x1010, [Handler(0x2000, "except", filter_addr=0x3000)], "x64-seh", 0x1000)]
+    assert adapter._comment_addresses(seh) == set(adapter._comment_lines(seh)) == {0x1000, 0x2000, 0x3000}
+
+
+def _many_pad_lsda(count: int) -> eh_frame.LSDA:
+    sites = [eh_frame.CallSite(4 * i, 4, 0x1000 + 0x10 * i, 1, ef_views.FUNC + 4 * i, ef_views.FUNC + 0x1000 + 0x10 * i)
+             for i in range(count)]  # fmt: skip
+    return eh_frame.LSDA(0, 0, 0xFF, 0x9B, 0x01, sites, [eh_frame.ActionRecord(0, 1, 0)], [ef_views.SLOT_INT])
+
+
+def test_catch_block_search_polls_cancel_and_caps_pads_inside_one_lsda(monkeypatch):
+    """One LSDA with many distinct landing pads: Cancel is polled between pads and the pads searched are capped."""
+    view = ef_views.elf_x64()
+    searched: list[int] = []
+    monkeypatch.setattr(adapter._CatchLocator, "locate", lambda self, filters, pad: searched.append(pad) or {})
+    asked: list[int] = []
+
+    def cancel_later() -> bool:
+        asked.append(1)
+        return len(asked) > 2
+
+    result = adapter.Recovery()
+    locator = adapter._CatchLocator(view, True, adapter.Progress(None, cancel_later))
+    adapter._lsda_regions(view, _many_pad_lsda(1000), ef_views.FUNC, adapter.Options(), result, lambda value, indirect: "int",
+                          locator, "dwarf-lsda", None)  # fmt: skip
+    assert result.cancelled and len(searched) == 128 and result.regions == []
+    monkeypatch.setattr(adapter, "MAX_LOCATED_PADS", 5)
+    searched.clear()
+    result = adapter.Recovery()
+    adapter._lsda_regions(view, _many_pad_lsda(20), ef_views.FUNC, adapter.Options(), result, lambda value, indirect: "int",
+                          adapter._CatchLocator(view, True), "dwarf-lsda", None)  # fmt: skip
+    assert len(searched) == 5 and len(result.regions) == 20 and not result.cancelled
+    assert "Only the first 5 landing pads of an LSDA searched for catch blocks of 20 were examined (limit)." in result.notes
+
+
+def test_push_call_counts_stay_bounded(monkeypatch):
+    """Code made of `push imm32; call rel32` pairs with distinct targets cannot grow the counter with its size."""
+    start = 0x401000
+    helper = 0x480000
+    code = bytearray()
+    for _ in range(30):  # a prolog helper called by 30 functions
+        code += b"\x68" + bytes(4) + b"\xe8" + struct.pack("<i", helper - (start + len(code) + 10))
+    code += (b"\x68" + bytes(4) + b"\xe8" + bytes(4)) * 200  # 200 targets called once each
+    naive = adapter._push_call_counts([(start, bytes(code))])
+    assert naive is not None and len(naive) == 201 and naive[helper] == 30
+    monkeypatch.setattr(adapter, "MAX_PROLOG_CALLEES", 16)
+    bounded = adapter._push_call_counts([(start, bytes(code))])
+    assert bounded is not None and len(bounded) <= 17 and bounded[helper] == 30
+    assert adapter._push_call_counts([(start, bytes(code))], lambda: True) is None
+
+
+def test_collected_name_text_is_bounded(monkeypatch):
+    """A few long names repeated by many handlers: the characters collected are capped, not only the entries."""
+    assert adapter.MAX_COLLECTED_TEXT == 64 * 1024 * 1024
+    name = "T" * 4000
+    region = TryRegion(0x1000, 0x1010, [Handler(0x2000 + h, "catch", name, spec_types=("ab",)) for h in range(8)], "dwarf-lsda",
+                       0x1000, personality="__gxx_personality_v0")  # fmt: skip
+    assert adapter._text_weight(region) == 8 * 4002 + len("__gxx_personality_v0")
+    monkeypatch.setattr(adapter, "MAX_COLLECTED_TEXT", 3 * adapter._text_weight(region))
+    result = adapter.Recovery()
+    result.add([region] * 5)
+    assert len(result.regions) == 3 and result.full and result.stats["regions dropped"] == 2
+    assert result.text == 3 * adapter._text_weight(region) and result.handlers == 3 * 16
+    assert result.notes == [f"Only the first {3 * adapter._text_weight(region)} characters of type and personality names "
+                            "were collected; the rest were dropped."]  # fmt: skip
+    plain = adapter.Recovery()
+    plain.add([TryRegion(0x1000, 0x1010, [Handler(0x2000, "finally")], "x64-seh", 0x1000)] * 5)
+    assert len(plain.regions) == 5 and plain.text == 0 and not plain.full

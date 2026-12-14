@@ -359,6 +359,8 @@ class EhFrame:
     terminated: bool = False
     cancelled: bool = False
     """``should_stop`` ended the scan early: the lists hold the records read until then."""
+    capped: bool = False
+    """``max_records`` ended the scan (``cap_records``): the lists hold the first ``max_records`` records."""
 
 
 def _record_body(reader: ByteReader, ctx: EncodingContext) -> ByteReader | None:
@@ -523,6 +525,8 @@ def parse_eh_frame_section(
     strict: bool = False,
     max_records: int = MAX_RECORDS,
     should_stop: Callable[[], bool] | None = None,
+    cap_records: bool = False,
+    on_error: Callable[[RecordError], None] | None = None,
 ) -> EhFrame:
     """Parse every record of an ``.eh_frame`` section whose first byte is at ``section_addr``.
 
@@ -530,7 +534,11 @@ def parse_eh_frame_section(
     locates the next record); with ``strict`` the first problem raises.  A
     length that runs past the data ends the scan.  ``should_stop()`` is asked
     every :data:`STOP_POLL_EVERY` records; when it returns true the scan ends
-    and the result is marked ``cancelled``.
+    and the result is marked ``cancelled``.  More than ``max_records`` records
+    raise :class:`ParseError`, or with ``cap_records`` end the scan with the
+    result marked ``capped``.  With ``on_error`` each malformed record is passed
+    to it instead of being kept in ``errors``, so a section full of bad records
+    costs no memory per record.
     """
     ctx = _context(section_addr, address_size, big_endian, text_base, data_base)
     reader = ByteReader(data)
@@ -544,6 +552,8 @@ def parse_eh_frame_section(
         if should_stop is not None and count % STOP_POLL_EVERY == 0 and should_stop():
             return EhFrame(cies, fdes, errors, terminated, cancelled=True)
         if count >= max_records:
+            if cap_records:
+                return EhFrame(cies, fdes, errors, terminated, capped=True)
             raise ParseError(f".eh_frame has more than {max_records} records", reader.tell())
         count += 1
         start = reader.tell()
@@ -552,7 +562,7 @@ def parse_eh_frame_section(
         except ParseError as exc:
             if strict:
                 raise
-            errors.append(RecordError(start, exc.message))
+            _record_error(errors, on_error, RecordError(start, exc.message))
             break
         if body is None:
             terminated = True
@@ -566,8 +576,15 @@ def parse_eh_frame_section(
         except ParseError as exc:
             if strict:
                 raise
-            errors.append(RecordError(start, exc.message))
+            _record_error(errors, on_error, RecordError(start, exc.message))
     return EhFrame(cies, fdes, errors, terminated)
+
+
+def _record_error(errors: list[RecordError], on_error: Callable[[RecordError], None] | None, error: RecordError) -> None:
+    if on_error is None:
+        errors.append(error)
+    else:
+        on_error(error)
 
 
 def parse_eh_frame(
@@ -620,6 +637,7 @@ def parse_fdes(
     ctx: EncodingContext,
     *,
     should_stop: Callable[[], bool] | None = None,
+    on_error: Callable[[int, ParseError], None] | None = None,
 ) -> tuple[list[FDE], list[tuple[int, ParseError]]]:
     """Parse the FDE records at ``offsets`` (for example those an ``.eh_frame_hdr`` lists).
 
@@ -629,7 +647,9 @@ def parse_fdes(
     use the same CIE share one :class:`CIE` and overlapping records cannot make
     the work grow faster than the data.  ``should_stop()`` is asked every
     :data:`STOP_POLL_EVERY` offsets; when it returns true the lists so far are
-    returned.
+    returned.  With ``on_error``, ``on_error(offset, error)`` receives each
+    problem instead of the returned list (which then stays empty), so a table
+    listing many bad offsets costs no memory per offset.
     """
     cache = _CieCache(data, ctx)
     fdes: list[FDE] = []
@@ -640,7 +660,10 @@ def parse_fdes(
         try:
             fdes.append(_fde_at(data, offset, cache))
         except ParseError as exc:
-            errors.append((offset, exc.with_traceback(None)))
+            if on_error is None:
+                errors.append((offset, exc.with_traceback(None)))
+            else:
+                on_error(offset, exc.with_traceback(None))
     return fdes, errors
 
 

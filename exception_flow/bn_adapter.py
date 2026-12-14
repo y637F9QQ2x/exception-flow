@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import bisect
 import contextlib
+import heapq
 import json
 import re
 from dataclasses import dataclass, field
@@ -80,6 +81,7 @@ MAX_COMMENT_ADDRESSES = 100_000
 MAX_TAGS = 100_000
 MAX_CODE_REFS = 50_000
 MAX_LINES_PER_COMMENT = 16
+MAX_LOCATED_PADS = 4096  # landing pads of one LSDA whose catch blocks are searched for
 MAX_STORED_REGIONS = 200_000
 MAX_COLLECTED_REGIONS = 500_000
 """Most regions one run collects (``models.MAX_STORED_REGIONS``); the rest are dropped with a note."""
@@ -88,6 +90,12 @@ MAX_COLLECTED_HANDLERS = 2_000_000
 
 About four per region at :data:`MAX_COLLECTED_REGIONS`, so real binaries reach the region limit first;
 tables whose regions repeat thousands of handlers stop here instead, with a note.
+"""
+MAX_COLLECTED_TEXT = 64 * 1024 * 1024
+"""Most characters of type names, exception-specification types and personality names one run collects.
+
+Names are shared in memory but copied for every handler that refers to them in sorting, reports, comments
+and the stored result, so a few long names repeated by many handlers are bounded here, with a note.
 """
 MAX_FUNCTION_LSDAS = 16
 """Most ``__unwind_info`` LSDA index rows decoded for one function by Show Exception Metadata."""
@@ -150,6 +158,8 @@ class Recovery:
     """:data:`MAX_COLLECTED_REGIONS` regions (or :data:`MAX_COLLECTED_HANDLERS` handlers) were collected; later ones are dropped."""
     handlers: int = 0
     """Handler entries collected so far (see :func:`_handler_weight`)."""
+    text: int = 0
+    """Characters of names collected so far (see :func:`_text_weight`)."""
 
     def bump(self, key: str, count: int = 1) -> None:
         self.stats[key] = self.stats.get(key, 0) + count
@@ -166,10 +176,11 @@ class Recovery:
 
     def add(self, regions: list[TryRegion]) -> None:
         """Collect ``regions``, in order, while there are at most :data:`MAX_COLLECTED_REGIONS` regions and
-        :data:`MAX_COLLECTED_HANDLERS` handler entries in all (the rest are counted and dropped)."""
+        :data:`MAX_COLLECTED_HANDLERS` handler entries and :data:`MAX_COLLECTED_TEXT` characters of names in
+        all (the rest are counted and dropped)."""
         room = max(0, MAX_COLLECTED_REGIONS - len(self.regions))
         taken = 0
-        by_handlers = False
+        by_handlers = by_text = False
         for region in regions:
             if taken >= room:
                 break
@@ -177,7 +188,12 @@ class Recovery:
             if self.handlers + weight > MAX_COLLECTED_HANDLERS:
                 by_handlers = True
                 break
+            text = _text_weight(region)
+            if self.text + text > MAX_COLLECTED_TEXT:
+                by_text = True
+                break
             self.handlers += weight
+            self.text += text
             taken += 1
         self.regions += regions if taken == len(regions) else regions[:taken]
         if taken == len(regions):
@@ -187,6 +203,9 @@ class Recovery:
             self.full = True
             if by_handlers:
                 self.note(f"Only the first {MAX_COLLECTED_HANDLERS} handlers were collected; the rest were dropped.")
+            elif by_text:
+                self.note(f"Only the first {MAX_COLLECTED_TEXT} characters of type and personality names were "
+                          "collected; the rest were dropped.")  # fmt: skip
             else:
                 self.note(f"Only the first {MAX_COLLECTED_REGIONS} regions were collected; the rest were dropped.")
 
@@ -207,6 +226,14 @@ class Recovery:
 def _handler_weight(region: TryRegion) -> int:
     """What a region's handlers hold: one entry each, plus their exception-specification types and continuations."""
     return sum(1 + len(handler.spec_types) + len(handler.continuations) for handler in region.handlers)
+
+
+def _text_weight(region: TryRegion) -> int:
+    """Characters of the names a region refers to, counted once per reference (as they are written out)."""
+    size = len(region.personality or "")
+    for handler in region.handlers:
+        size += len(handler.type_name or "") + sum(len(name) for name in handler.spec_types)
+    return size
 
 
 class Progress:
@@ -761,7 +788,7 @@ def _use_groups(uses: list[_Use]) -> dict[int, list[_Use]]:
 
 def _classify_handler(
     bv: Any, image: bytearray, base: int, pdata: _Pdata, handler_rva: int, group: list[_Use], arch: str,
-    names: _HandlerNames,
+    names: _HandlerNames, progress: Progress | None = None,
 ) -> tuple[str, str]:  # fmt: skip
     """``(kind, how)`` of one handler routine: by name, then by what it calls, then by the tables ``group`` holds."""
     addr = base + handler_rva
@@ -776,8 +803,9 @@ def _classify_handler(
     samples = [infer.HandlerUse(u.begin, u.primary, u.end, u.handler_data) for u in group]
     gs_code = arch == "x86_64" and infer.looks_like_gs_handler_check(_read(bv, addr, 0x40))
     inference = infer.infer_handler_kind(
-        image, samples, owner=pdata.owner, is_code=lambda rva: _is_code(bv, base + rva), gs_code=gs_code
-    )
+        image, samples, owner=pdata.owner, is_code=lambda rva: _is_code(bv, base + rva), gs_code=gs_code,
+        cancelled=None if progress is None else (lambda: progress.cancelled),
+    )  # fmt: skip
     return inference.kind, "structure"
 
 
@@ -788,8 +816,11 @@ class _PdataKinds:
     routine is then classified (and cached) from the entries that use it.
     """
 
-    def __init__(self, bv: Any, image: bytearray, base: int, arch: str, options: Options) -> None:
+    def __init__(
+        self, bv: Any, image: bytearray, base: int, arch: str, options: Options, progress: Progress | None = None
+    ) -> None:
         self.bv, self.image, self.base, self.arch, self.options = bv, image, base, arch, options
+        self.progress = progress or Progress()
         self.names = _HandlerNames(bv, arch)
         self.cache: dict[int, tuple[str, str]] = {}
         self._table: tuple[_Pdata, dict[int, list[_Use]]] | None = None
@@ -816,8 +847,9 @@ class _PdataKinds:
         if handler_rva not in self.cache:
             pdata, groups = self._load()
             self.cache[handler_rva] = _classify_handler(
-                self.bv, self.image, self.base, pdata, handler_rva, groups.get(handler_rva, []), self.arch, self.names
-            )
+                self.bv, self.image, self.base, pdata, handler_rva, groups.get(handler_rva, []), self.arch, self.names,
+                self.progress,
+            )  # fmt: skip
         return self.cache[handler_rva]
 
 
@@ -838,7 +870,7 @@ def _handler_kinds(
             result.cancelled = True
             return kinds
         addr = base + handler_rva
-        kind, how = _classify_handler(bv, image, base, pdata, handler_rva, groups[handler_rva], arch, names)
+        kind, how = _classify_handler(bv, image, base, pdata, handler_rva, groups[handler_rva], arch, names, progress)
         if kind == "unknown":
             result.bump("unrecognised handler routines")
             result.bump("unrecognised handlers", len(groups[handler_rva]))
@@ -997,21 +1029,41 @@ def _code_ranges(bv: Any) -> list[tuple[int, int]]:
 
 _PUSH_CALL = re.compile(rb"(?=\x68.{4}\xe8(.{4}))", re.DOTALL)
 _PUSH_CALL_REACH = 9  # the longest match (10 bytes) minus one: see recover.windowed_matches
+MAX_PROLOG_CALLEES = 1 << 18  # distinct push/call targets counted before the least-called half is dropped
+MAX_PROLOG_CANDIDATES = 4096  # most-called targets checked for the helper's code
+
+
+def _push_call_counts(codes: list[tuple[int, bytes]], cancelled: Callable[[], bool] | None = None) -> dict[int, int] | None:
+    """How often each ``push imm32; call rel32`` target is called (``None`` on a cancel).
+
+    A helper is called by every function that uses it: when more than
+    :data:`MAX_PROLOG_CALLEES` distinct targets are counted, those called no
+    more often than the median are dropped (at least half of them), so code
+    made of such pairs cannot grow the table with its size.
+    """
+    callees: dict[int, int] = {}
+    for start, code in codes:
+        for match in recover.windowed_matches(_PUSH_CALL, code, _PUSH_CALL_REACH, cancelled=cancelled):
+            target = (start + match.start() + 10 + int.from_bytes(match.group(1), "little", signed=True)) & 0xFFFFFFFF
+            callees[target] = callees.get(target, 0) + 1
+            if len(callees) > MAX_PROLOG_CALLEES:
+                floor = sorted(callees.values())[len(callees) // 2]
+                callees = {value: count for value, count in callees.items() if count > floor}
+        if cancelled is not None and cancelled():
+            return None
+    return callees
 
 
 def _prolog_helpers(
     bv: Any, codes: list[tuple[int, bytes]], targets: dict[int, str], cancelled: Callable[[], bool] | None = None
 ) -> set[int]:
     """Unnamed ``__SEH_prolog4``-style helpers (and the handlers they push), found by their code."""
-    callees: dict[int, int] = {}
-    for start, code in codes:
-        for match in recover.windowed_matches(_PUSH_CALL, code, _PUSH_CALL_REACH, cancelled=cancelled):
-            target = (start + match.start() + 10 + int.from_bytes(match.group(1), "little", signed=True)) & 0xFFFFFFFF
-            callees[target] = callees.get(target, 0) + 1
-        if cancelled is not None and cancelled():
-            return set()
+    callees = _push_call_counts(codes, cancelled)
+    if callees is None:
+        return set()
     found: set[int] = set()
-    for callee in sorted(callees, key=lambda value: -callees[value])[:4096]:
+    # nlargest is sorted(..., reverse=True)[:n] (ties keep their first-seen order) without sorting every target
+    for callee in heapq.nlargest(MAX_PROLOG_CANDIDATES, callees, key=callees.__getitem__):
         if callee in targets:
             continue
         handler = infer.seh_prolog_handler(_read(bv, callee, 12))
@@ -1192,7 +1244,7 @@ def _stub_owners(
     for start, code in codes:
         if cancelled is not None and cancelled():
             break
-        for value, users in recover.immediate_sites(code, start, accept=near_stub, cancelled=cancelled).items():
+        for value, users in recover.immediate_sites(code, start, accept=near_stub, cancelled=cancelled, stub_reach=96).items():
             stub_refs.setdefault(value, []).extend(users)
     owners: dict[int, int] = {}
     for site in sites:
@@ -1360,17 +1412,27 @@ def _note_bases(bv: Any, result: Recovery) -> None:
     result.note(f"DWARF pointer bases: textrel {text_part}, datarel {data_part}.")
 
 
+SECTION_CACHE_BUDGET = 2
+"""The sections one :class:`_SectionCache` keeps hold at most this many times its per-section limit."""
+
+
 class _SectionCache:
     """Reads (once) the section that holds an LSDA or ``.ARM.extab`` entry.
 
     A section larger than ``limit`` (its size comes from the file) is not read
-    whole: a bounded window at the address is read instead, every time.
+    whole: a bounded window at the address is read instead, every time.  The
+    sections kept hold at most :data:`SECTION_CACHE_BUDGET` times ``limit``
+    bytes in all: the least recently used ones are dropped (and read again when
+    needed), so many large sections cannot pile up in memory, while two large
+    sections used in turn are still read only once.
     """
 
     def __init__(self, bv: Any, limit: int = DEFAULT_MAX_IMAGE) -> None:
         self.bv = bv
         self.limit = limit
-        self.cache: dict[int, tuple[int, bytes]] = {}
+        self.budget = SECTION_CACHE_BUDGET * limit
+        self.cache: dict[int, tuple[int, bytes]] = {}  # least recently used first
+        self.held = 0
 
     def _section(self, addr: int) -> Any | None:
         try:
@@ -1394,9 +1456,14 @@ class _SectionCache:
         if int(section.length) > self.limit:
             return addr, _read(self.bv, addr, min(16 * LSDA_WINDOW, self.limit))
         start = int(section.start)
-        if start not in self.cache:
-            self.cache[start] = (start, _read(self.bv, start, int(section.length)))
-        return self.cache[start]
+        entry = self.cache.pop(start, None)
+        if entry is None:
+            entry = (start, _read(self.bv, start, int(section.length)))
+            self.held += len(entry[1])
+            while self.cache and self.held > self.budget:
+                self.held -= len(self.cache.pop(next(iter(self.cache)))[1])
+        self.cache[start] = entry
+        return entry
 
 
 def _demangle_type(bv: Any, mangled: str) -> str | None:
@@ -1592,10 +1659,11 @@ def _pad_blocks(bv: Any, function: Any) -> list[flow.PadBlock]:
 class _CatchLocator:
     """Finds the catch block behind each DWARF landing pad, per function (cached)."""
 
-    def __init__(self, bv: Any, enabled: bool) -> None:
+    def __init__(self, bv: Any, enabled: bool, progress: Progress | None = None) -> None:
         self.bv = bv
         self.enabled = enabled and _arch_family(bv) in ("x86_64", "x86", "aarch64", "arm")
-        self.blocks: dict[int, list[flow.PadBlock]] = {}
+        self.progress = progress or Progress()
+        self.blocks: dict[int, dict[int, flow.PadBlock]] = {}  # function start -> {block start: block}, built once
         self.names: dict[int, bool] = {}
         family = _arch_family(bv)
         self.selector = _full_register(bv, _SELECTOR.get(family, "r1"))
@@ -1617,7 +1685,7 @@ class _CatchLocator:
         for function in functions:
             start = int(function.start)
             if start not in self.blocks:
-                self.blocks[start] = _pad_blocks(self.bv, function)
+                self.blocks[start] = flow.index_pad_blocks(_pad_blocks(self.bv, function))
             found = flow.locate_catch_blocks(self.blocks[start], site_pad, self.selector, filters, self.is_begin_catch)
             if found:
                 return found
@@ -1643,7 +1711,13 @@ def _lsda_regions(
                 continue
             filters = filters_by_pad.setdefault(site.landing_pad_addr, set())
             filters.update(action.type_filter for action in lsda.actions_for(site) if action.type_filter > 0)
-    for pad in sorted(filters_by_pad):
+    pads = sorted(filters_by_pad)
+    if len(pads) > MAX_LOCATED_PADS:
+        result.capped("landing pads of an LSDA searched for catch blocks", MAX_LOCATED_PADS, len(pads))
+    for index, pad in enumerate(pads[:MAX_LOCATED_PADS]):
+        if index % 64 == 0 and locator.progress.cancelled:  # one LSDA can list many pads: poll inside it
+            result.cancelled = True
+            return
         for type_filter, address in locator.locate(filters_by_pad[pad], pad).items():
             if address != pad:
                 blocks[(pad, type_filter)] = address
@@ -1713,6 +1787,25 @@ def _eh_frame_data(
     return hdr.eh_frame_ptr, data, hdr
 
 
+class _Problems:
+    """The first :data:`MAX_ERRORS` problems of one parse and how many there were, in bounded memory."""
+
+    def __init__(self) -> None:
+        self.kept: list[str] = []
+        self.count = 0
+
+    def add(self, text: str) -> None:
+        self.count += 1
+        if len(self.kept) < MAX_ERRORS:
+            self.kept.append(text)
+
+    def report(self, result: Recovery) -> None:
+        for text in self.kept:
+            result.error(text)
+        if self.count > len(self.kept):
+            result.bump("problems", self.count - len(self.kept))
+
+
 def _collect_eh_frame(bv: Any, options: Options, result: Recovery, progress: Progress, seen: set[int]) -> None:
     located = _eh_frame_data(bv, result, options)
     if located is None:
@@ -1721,35 +1814,42 @@ def _collect_eh_frame(bv: Any, options: Options, result: Recovery, progress: Pro
     ctx = _encoding_context(bv, start)
     _note_bases(bv, result)
     stop = lambda: progress.cancelled  # noqa: E731
+    # Problems go to a bounded sink: a section of a million bad records must not keep a million errors.
+    problems = _Problems()
     parsed = eh_frame.parse_eh_frame_section(
         data, start, address_size=ctx.address_size, big_endian=ctx.big_endian, text_base=ctx.text_base,
-        data_base=ctx.data_base, should_stop=stop,
+        data_base=ctx.data_base, should_stop=stop, max_records=eh_frame.MAX_RECORDS, cap_records=True,
+        on_error=lambda problem: problems.add(f".eh_frame record at {start + problem.offset:#x}: {problem.message}"),
     )  # fmt: skip
     if parsed.cancelled:
         result.cancelled = True
         return
     fdes = list(parsed.fdes)
-    for problem in parsed.errors:
-        result.error(f".eh_frame record at {start + problem.offset:#x}: {problem.message}")
+    problems.report(result)
+    if parsed.capped:
+        result.capped(".eh_frame records", eh_frame.MAX_RECORDS)
     if hdr is not None:
         known = {start + fde.offset for fde in fdes}
         offsets = [fde_addr - start for _, fde_addr in hdr.table
                    if fde_addr not in known and 0 <= fde_addr - start < len(data)]  # fmt: skip
-        listed, problems = eh_frame.parse_fdes(data, offsets, ctx, should_stop=stop)
+        problems = _Problems()
+        listed, _ = eh_frame.parse_fdes(
+            data, offsets, ctx, should_stop=stop,
+            on_error=lambda offset, exc: problems.add(f"FDE {start + offset:#x} (listed in .eh_frame_hdr): {_where(exc, start)}"),
+        )  # fmt: skip
         if progress.cancelled:
             result.cancelled = True
             return
         fdes += listed
         if listed:
             result.bump("FDEs from .eh_frame_hdr", len(listed))
-        for offset, exc in problems:
-            result.error(f"FDE {start + offset:#x} (listed in .eh_frame_hdr): {_where(exc, start)}")
+        problems.report(result)
     result.bump("FDEs", len(fdes))
     if len(fdes) > options.max_entries:
         result.capped("FDEs", options.max_entries, len(fdes))
     windows = _SectionCache(bv, options.max_image_bytes)
     namer = _type_namer(bv)
-    locator = _CatchLocator(bv, options.analyse_code)
+    locator = _CatchLocator(bv, options.analyse_code, progress)
     for index, fde in enumerate(fdes[: options.max_entries]):
         if index % 2048 == 0:
             progress.update(f"Exception Flow: FDE {index}/{len(fdes)}")
@@ -1808,7 +1908,7 @@ def _collect_compact_unwind(bv: Any, options: Options, result: Recovery, progres
     ctx = _encoding_context(bv, start)
     windows = _SectionCache(bv, options.max_image_bytes)
     namer = _type_namer(bv)
-    locator = _CatchLocator(bv, options.analyse_code)
+    locator = _CatchLocator(bv, options.analyse_code, progress)
     for index, entry in enumerate(info.lsdas[: options.max_entries]):
         if index % 2048 == 0:
             progress.update(f"Exception Flow: compact unwind LSDA {index}/{len(info.lsdas)}")
@@ -1875,7 +1975,7 @@ def _collect_arm_ehabi(bv: Any, options: Options, result: Recovery, progress: Pr
     ctx = _encoding_context(bv, start)
     windows = _SectionCache(bv, options.max_image_bytes)
     namer = _type_namer(bv)
-    locator = _CatchLocator(bv, options.analyse_code)
+    locator = _CatchLocator(bv, options.analyse_code, progress)
     mode = _target2_mode(bv)
     compact = 0
     for index, entry in enumerate(entries[: options.max_entries]):
@@ -1924,8 +2024,12 @@ def _collect_arm_ehabi(bv: Any, options: Options, result: Recovery, progress: Pr
 
 def _collect_dwarf(bv: Any, options: Options, result: Recovery, progress: Progress) -> None:
     seen: set[int] = set()
-    for collector in (_collect_eh_frame, _collect_compact_unwind, _collect_arm_ehabi):
-        collector(bv, options, result, progress, seen)
+    for label, collector in ((".eh_frame", _collect_eh_frame), ("__unwind_info", _collect_compact_unwind),
+                             (".ARM.exidx", _collect_arm_ehabi)):  # fmt: skip
+        try:  # one bad table must not keep the other collectors from running
+            collector(bv, options, result, progress, seen)
+        except ParseError as exc:
+            result.error(f"{label}: {exc}")
         if result.cancelled:
             return
 
@@ -2001,13 +2105,12 @@ def _one_line(text: str) -> str:
 
 
 def _comment_lines(regions: list[TryRegion]) -> dict[int, list[str]]:
-    lines: dict[int, list[str]] = {}
+    # Each address's lines are an insertion-ordered set (a dict), so many regions sharing one
+    # handler or landing pad cost linear, not quadratic, time.
+    lines: dict[int, dict[str, None]] = {}
 
     def add(addr: int, text: str) -> None:
-        text = _one_line(text)
-        bucket = lines.setdefault(addr, [])
-        if text not in bucket:
-            bucket.append(text)
+        lines.setdefault(addr, {})[_one_line(text)] = None
 
     for region in regions:
         span = region.span()
@@ -2020,7 +2123,21 @@ def _comment_lines(regions: list[TryRegion]) -> dict[int, list[str]]:
                 add(handler.filter_addr, f"SEH filter for {span}")
             if handler.landing_pad is not None and handler.landing_pad != handler.addr:
                 add(handler.landing_pad, f"landing pad for {span}")
-    return lines
+    return {addr: list(bucket) for addr, bucket in lines.items()}
+
+
+def _comment_addresses(regions: list[TryRegion]) -> set[int]:
+    """The addresses :func:`_comment_lines` comments on, without building the text."""
+    addresses: set[int] = set()
+    for region in regions:
+        addresses.add(region.start_addr)
+        for handler in region.handlers:
+            addresses.add(handler.addr)
+            if handler.filter_addr is not None:
+                addresses.add(handler.filter_addr)
+            if handler.landing_pad is not None and handler.landing_pad != handler.addr:
+                addresses.add(handler.landing_pad)
+    return addresses
 
 
 def _set_comment(bv: Any, addr: int, ours: list[str]) -> bool:
@@ -2218,7 +2335,7 @@ def _remove_code_ref(bv: Any, function_addr: int, from_addr: int, to_addr: int) 
 def _strip_previous(bv: Any, record: dict[str, Any], previous_regions: list[TryRegion], keep: set[int]) -> int:
     """Remove the comments, tags and code references of the previous run (not its functions)."""
     stripped = 0
-    addresses = set(_int_list(record, "comments")) | set(_comment_lines(previous_regions))
+    addresses = set(_int_list(record, "comments")) | _comment_addresses(previous_regions)
     for addr in sorted(addresses - keep):
         if _set_comment(bv, addr, []):
             stripped += 1
@@ -2436,7 +2553,7 @@ def remove_annotations(bv: Any, *, delete_functions: bool = False) -> dict[str, 
         previous = None
     addresses = set(_int_list(record, "comments"))
     if previous is not None:
-        addresses |= set(_comment_lines(previous.regions))
+        addresses |= _comment_addresses(previous.regions)
     try:
         addresses |= {addr for addr, text in dict(bv.address_comments).items() if COMMENT_PREFIX in (text or "")}
     except Exception:
@@ -2492,7 +2609,7 @@ def remove_comments(bv: Any, regions: list[TryRegion]) -> int:
     """Strip this plugin's comment lines from every address ``regions`` annotate."""
     removed = 0
     with _undo_group(bv):
-        for addr in sorted(_comment_lines(regions)):
+        for addr in sorted(_comment_addresses(regions)):
             if _set_comment(bv, addr, []):
                 removed += 1
     return removed
@@ -2692,18 +2809,23 @@ def _describe_funcinfo4(bv: Any, image: bytearray, base: int, rva: int, progress
     return lines
 
 
-def _lsda_function(bv: Any, addr: int, options: Options, progress: Progress | None = None) -> int | None:
+def _lsda_function(bv: Any, addr: int, options: Options, progress: Progress | None = None) -> tuple[int | None, bool]:
+    """``(start of the function whose FDE points at the LSDA at addr, whether the scan stopped at the record cap)``."""
     progress = progress or Progress()
     section = _eh_frame_section(bv)
     if section is None:
-        return None
+        return None, False
     ctx = _encoding_context(bv, int(section.start))
     data = _read_capped(bv, int(section.start), int(section.length), options.max_image_bytes, ".eh_frame") or b""
+    # Only the FDEs are used: bad records are not kept, and a section of more records than the cap is
+    # searched up to the cap instead of failing.
     frames = eh_frame.parse_eh_frame_section(
         data, int(section.start), address_size=ctx.address_size, big_endian=ctx.big_endian, text_base=ctx.text_base,
-        data_base=ctx.data_base, should_stop=lambda: progress.cancelled,
+        data_base=ctx.data_base, should_stop=lambda: progress.cancelled, max_records=eh_frame.MAX_RECORDS,
+        cap_records=True, on_error=lambda _problem: None,
     )  # fmt: skip
-    return next((fde.initial_loc for fde in frames.fdes if fde.lsda_ptr == addr), None)
+    found = next((fde.initial_loc for fde in frames.fdes if fde.lsda_ptr == addr), None)
+    return found, found is None and frames.capped
 
 
 def describe_at(
@@ -2748,7 +2870,7 @@ def _describe_at(
             return "UNWIND_INFO", lines
         primary = chain[-1]
         if primary.handler_rva is not None:
-            lines.append(_handler_line(bv, base, primary.handler_rva, _PdataKinds(bv, image, base, "x86_64", options)))
+            lines.append(_handler_line(bv, base, primary.handler_rva, _PdataKinds(bv, image, base, "x86_64", options, progress)))
         return "UNWIND_INFO", lines
     if kind == "arm64_xdata":
         image = _image_bytes(bv, base, options.max_image_bytes)
@@ -2756,7 +2878,7 @@ def _describe_at(
         xdata = arm64_unwind.parse_arm64_xdata(image, xdata_rva)
         lines += describe_arm64_xdata(xdata, base)
         if xdata.handler_rva is not None:
-            lines.append(_handler_line(bv, base, xdata.handler_rva, _PdataKinds(bv, image, base, "aarch64", options)))
+            lines.append(_handler_line(bv, base, xdata.handler_rva, _PdataKinds(bv, image, base, "aarch64", options, progress)))
         return "ARM64 .xdata", lines
     if kind == "c_scope":
         head = _read(bv, addr, 4)
@@ -2800,10 +2922,13 @@ def _describe_at(
             )  # fmt: skip
             lines += describe_lsda(lsda, lsda_start)
         return ".ARM.exidx entry", lines
-    func_base = _lsda_function(bv, addr, options, progress)
+    func_base, capped = _lsda_function(bv, addr, options, progress)
     lsda = eh_frame.parse_lsda(window, addr - window_start, _encoding_context(bv, window_start, func_base))
     lines = describe_lsda(lsda, window_start)
-    if func_base is None:
+    if capped:
+        lines.insert(0, f"no FDE among the first {eh_frame.MAX_RECORDS} .eh_frame records (limit) points at this LSDA: "
+                        "call-site offsets are shown from 0")  # fmt: skip
+    elif func_base is None:
         lines.insert(0, "no FDE points at this LSDA: call-site offsets are shown from 0")
     return "LSDA", lines
 
@@ -2883,7 +3008,7 @@ def _function_pe(bv: Any, function: Any, options: Options, report: _Report) -> N
     begin = int(function.start) - base
     table = memoryview(image)[start : start + size]
     lines = report.lines
-    kinds = _PdataKinds(bv, image, base, "aarch64" if _is_arm64(bv) else "x86_64", options)
+    kinds = _PdataKinds(bv, image, base, "aarch64" if _is_arm64(bv) else "x86_64", options, progress)
     if _is_arm64(bv):
         for index, entry in enumerate(arm64_unwind.parse_arm64_pdata(table, start)):
             if index % 2048 == 0 and progress.cancelled:
@@ -2988,20 +3113,34 @@ def _function_dwarf(bv: Any, function: Any, options: Options, report: _Report) -
     if located is not None:
         frame_start, data, hdr = located
         ctx = _encoding_context(bv, frame_start)
+        # The report lists no section-wide record problems, so none are kept; a section of more records
+        # than the cap is scanned up to the cap (the lookup table below may still find the FDE).
         parsed = eh_frame.parse_eh_frame_section(
             data, frame_start, address_size=ctx.address_size, big_endian=ctx.big_endian, text_base=ctx.text_base,
-            data_base=ctx.data_base, should_stop=stop,
+            data_base=ctx.data_base, should_stop=stop, max_records=eh_frame.MAX_RECORDS, cap_records=True,
+            on_error=lambda _problem: None,
         )  # fmt: skip
         if parsed.cancelled:
             return
+        if parsed.capped:
+            lines += ["", f".eh_frame: only the first {eh_frame.MAX_RECORDS} records were scanned (limit)"]
         fdes = [fde for fde in parsed.fdes if fde.contains(start)]
         if not fdes and hdr is not None:  # the linear scan may have stopped early: use the lookup table
             offsets = [fde_addr - frame_start for location, fde_addr in hdr.table if location == start]
-            listed, problems = eh_frame.parse_fdes(data, offsets, ctx, should_stop=stop)
+            problems = _Problems()  # the first MAX_ERRORS problems are listed, the rest only counted
+            listed, _ = eh_frame.parse_fdes(
+                data, offsets, ctx, should_stop=stop,
+                on_error=lambda offset, exc: problems.add(
+                    f"FDE {frame_start + offset:#x} (listed in .eh_frame_hdr): {_where(exc, frame_start)}"
+                ),
+            )  # fmt: skip
             if progress.cancelled:
                 return
-            for offset, exc in problems:
-                lines += ["", f"FDE {frame_start + offset:#x} (listed in .eh_frame_hdr): {_where(exc, frame_start)}"]
+            for text in problems.kept:
+                lines += ["", text]
+            if problems.count > len(problems.kept):
+                lines += ["", f"... {problems.count - len(problems.kept)} more FDEs listed in .eh_frame_hdr could not "
+                              "be read (limit)"]  # fmt: skip
             fdes += listed
         for fde in fdes:
             if progress.cancelled:  # each FDE's LSDA is decoded: poll on every one

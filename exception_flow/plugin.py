@@ -413,6 +413,33 @@ class _ReportTask(bn.BackgroundTaskThread):
             _log_error(f"decoding failed:\n{traceback.format_exc()}")
 
 
+class _ResultTask(bn.BackgroundTaskThread):
+    """Loads, renders and shows or writes a result off the UI thread (a stored result can hold 200k regions).
+
+    ``work(task)`` does the job and may poll ``task.cancelled`` between its
+    steps; what it returns is kept in ``value``.
+    """
+
+    def __init__(self, text: str, name: str, work: Callable[[_ResultTask], Any]) -> None:
+        bn.BackgroundTaskThread.__init__(self, f"{TITLE}: {text}", True)
+        self.name = name
+        self.work = work
+        self.value: Any = None
+
+    def run(self) -> None:
+        try:
+            self.value = self.work(self)
+        except Exception:  # the thread wrapper calls finish() afterwards
+            _log_error(f"{self.name} failed:\n{traceback.format_exc()}")
+
+
+def _in_background(text: str, name: str, work: Callable[[_ResultTask], Any]) -> Any:
+    """Run ``work`` in a :class:`_ResultTask`; its value when it has already finished, else ``None``."""
+    task = _ResultTask(text, name, work)
+    task.start()
+    return task.value
+
+
 class _RemoveTask(bn.BackgroundTaskThread):
     """Removes the annotations in the background, holding the view's slot so no Recover runs meanwhile."""
 
@@ -505,9 +532,12 @@ def _latest(bv: Any) -> tuple[adapter.Recovery | None, bool]:
 
 
 def _show_last(bv: Any) -> None:
-    result, preview = _latest(bv)
-    if result is not None:
-        _show_result(bv, result, PREVIEW_TITLE if preview else f"{TITLE} report")
+    def work(task: _ResultTask) -> None:
+        result, preview = _latest(bv)
+        if result is not None and not task.cancelled:
+            _show_result(bv, result, PREVIEW_TITLE if preview else f"{TITLE} report")
+
+    _in_background("rendering the last report...", "_show_last", work)
 
 
 def _ask_export_path(bv: Any) -> str | None:
@@ -532,6 +562,12 @@ def _ask_export_path(bv: Any) -> str | None:
 
 
 def _export(bv: Any) -> str | None:
+    """Export Regions, in the background; the path written when the task has already finished."""
+    value = _in_background("exporting the regions...", "_export", lambda task: _export_now(bv, task))
+    return value if isinstance(value, str) else None
+
+
+def _export_now(bv: Any, task: _ResultTask) -> str | None:
     result, preview = _latest(bv)
     if result is None:
         return None
@@ -539,7 +575,7 @@ def _export(bv: Any) -> str | None:
         _log_error("Export Regions needs the user interface; from a script use bn_adapter.load_recovery and core.report")
         return None
     path = _ask_export_path(bv)
-    if path is None:
+    if path is None or task.cancelled:
         return None
     if path.lower().endswith(".csv"):
         text = render_csv(result.regions, _names(bv))
@@ -547,6 +583,8 @@ def _export(bv: Any) -> str | None:
         summary = {"stats": result.stats, "notes": result.notes, "errors": result.errors, "problems": result.problem_count,
                    "applied": not preview}  # fmt: skip
         text = render_json(result.regions, summary)
+    if task.cancelled:
+        return None
     try:
         with open(path, "w", encoding="utf-8", newline="") as handle:
             handle.write(text)
@@ -612,8 +650,13 @@ def _remove_annotations(bv: Any) -> dict[str, int] | None:
 
 
 def _function_handlers(bv: Any, function: Any) -> None:
+    _in_background("finding the handlers of this function...", "_function_handlers",
+                   lambda task: _function_handlers_now(bv, function, task))  # fmt: skip
+
+
+def _function_handlers_now(bv: Any, function: Any, task: _ResultTask) -> None:
     result, preview = _latest(bv)
-    if result is None:
+    if result is None or task.cancelled:
         return
     protecting = adapter.regions_for_function(result.regions, function)
     handled = adapter.regions_handled_by(result.regions, function)
@@ -629,7 +672,8 @@ def _function_handlers(bv: Any, function: Any) -> None:
     name_of = _names(bv)
     markdown = render_markdown(protecting, title=title, summary=summary, name_of=name_of, handled=handled)
     text = render_text(protecting + handled, title=title, summary=summary.replace("**", ""), name_of=name_of)
-    _show(bv, title, markdown, text)
+    if not task.cancelled:
+        _show(bv, title, markdown, text)
 
 
 def _function_metadata(bv: Any, function: Any) -> _ReportTask:

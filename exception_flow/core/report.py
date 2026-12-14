@@ -281,26 +281,42 @@ class _RowWriter:
         (self._quoted if breaks else self._minimal).writerow(row)
 
 
+_FORMULA_LEADS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _cell(text: str) -> str:
+    """A name taken from the binary, made inert for spreadsheets (CSV/formula injection).
+
+    A cell starting with ``=``, ``+``, ``-``, ``@``, a tab or a carriage return is
+    evaluated as a formula by spreadsheet programs; a leading ``'`` keeps it text.
+    """
+    return "'" + text if text.startswith(_FORMULA_LEADS) else text
+
+
 def render_csv(regions: Sequence[TryRegion], name_of: NameOf | None = None) -> str:
-    """One row per handler (a region without handlers gets one row)."""
+    """One row per handler (a region without handlers gets one row).
+
+    Cells holding text from the binary (function and type names, descriptions)
+    are neutralised against formula injection with :func:`_cell`.
+    """
     out = io.StringIO()
     writer = _RowWriter(out)
     writer.writerow(_CSV_FIELDS)
     for region in regions:
         function = "" if region.function_addr is None else f"{region.function_addr:#x}"
         name = (name_of(region.function_addr) if name_of is not None and region.function_addr is not None else None) or ""
-        head = [function, name, f"{region.start_addr:#x}", f"{region.end_addr:#x}", region.source,
+        head = [function, _cell(name), f"{region.start_addr:#x}", f"{region.end_addr:#x}", region.source,
                 state_label(region.source, region.state, region.enclosing), " ".join(region.flags)]  # fmt: skip
         if not region.handlers:
-            writer.writerow(head + ["", "", "", "", "", region.describe()])
+            writer.writerow(head + ["", "", "", "", "", _cell(region.describe())])
         for handler in region.handlers:
             writer.writerow(head + [
                 handler.kind,
                 f"{handler.addr:#x}",
-                handler.type_name or "",
+                _cell(handler.type_name or ""),
                 "" if handler.filter_addr is None else f"{handler.filter_addr:#x}",
                 "" if handler.landing_pad is None else f"{handler.landing_pad:#x}",
-                handler.describe(),
+                _cell(handler.describe()),
             ])  # fmt: skip
     return out.getvalue()
 

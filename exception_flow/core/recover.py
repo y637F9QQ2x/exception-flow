@@ -210,22 +210,40 @@ def immediate_sites(
     *,
     accept: Callable[[int], bool] | None = None,
     cancelled: Callable[[], bool] | None = None,
+    stub_reach: int | None = None,
 ) -> dict[int, list[int]]:
     """Addresses of ``push imm32``/``mov eax, imm32`` instructions, keyed by immediate.
 
     With ``wanted``, only those immediates are collected; ``accept(value)``
     selects them without building a set (with both, a value must pass both).
     The code is searched in windows; ``cancelled()`` ends the scan early.
+
+    With ``stub_reach`` (the ``max_back`` of :func:`stub_owner`), each value
+    keeps only the users :func:`stub_owner` can pick: the lowest one, those in
+    ``[value, value + stub_reach]`` and the lowest one above that range, so a
+    code segment full of matching bytes cannot grow the lists without bound.
     """
     keep = None if wanted is None else set(wanted)
     sites: dict[int, list[int]] = {}
+    lowest: dict[int, int] = {}
+    beyond: dict[int, int] = {}
     for match in windowed_matches(_IMMEDIATE, code, _IMMEDIATE_REACH, cancelled=cancelled):
         value = _u32(match.group(1))
         if keep is not None and value not in keep:
             continue
         if accept is not None and not accept(value):
             continue
-        sites.setdefault(value, []).append(code_addr + match.start())
+        user = code_addr + match.start()
+        if stub_reach is None or value <= user <= value + stub_reach:
+            sites.setdefault(value, []).append(user)
+            continue
+        if user < value:
+            lowest[value] = min(user, lowest.get(value, user))
+        else:
+            beyond[value] = min(user, beyond.get(value, user))
+    for extra in (lowest, beyond):
+        for value, user in extra.items():
+            sites.setdefault(value, []).append(user)
     return sites
 
 

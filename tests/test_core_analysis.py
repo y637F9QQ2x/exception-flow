@@ -219,6 +219,19 @@ def test_locate_catch_blocks_compare_chain():
     assert flow.locate_catch_blocks(blocks, 0x100, "rdx", {1, 2}, _is_begin_catch) == {1: 0x200, 2: 0x300}
 
 
+def test_locate_catch_blocks_takes_a_prebuilt_index():
+    """The adapter indexes a function's blocks once and reuses the index for every landing pad."""
+    blocks = [
+        flow.PadBlock(0x100, (), branch=("rdx", 1, True, 0x200, 0x300)),
+        flow.PadBlock(0x200, (("call", 0xBEEF),)),
+        flow.PadBlock(0x300, (("call", 0xBEEF),)),
+    ]
+    index = flow.index_pad_blocks(blocks)
+    assert sorted(index) == [0x100, 0x200, 0x300] and index[0x200] is blocks[1]
+    assert flow.locate_catch_blocks(index, 0x100, "rdx", {1, 2}, _is_begin_catch) == {1: 0x200, 2: 0x300}
+    assert flow.locate_catch_blocks(index, 0x200, "rdx", {1}, _is_begin_catch) == {1: 0x200}
+
+
 def test_locate_catch_blocks_fallthrough_and_single_filter():
     blocks = [
         flow.PadBlock(0x100, (), branch=("rdx", 1, True, 0x200, 0x300)),
@@ -291,6 +304,46 @@ def test_infer_kat_tables():
     assert infer.plausible_kinds(image, seh, owner=wrong_owner, is_code=_code) == set()
     assert infer.plausible_kinds(image, seh, owner=owner, is_code=lambda rva: False) == set()
     assert infer.plausible_kinds(image, cxx, owner=owner, is_code=lambda rva: False) == set()
+
+
+def test_infer_checks_a_shared_funcinfo_once_and_polls_cancel():
+    """32 functions sharing one FuncInfo: its entries are checked once, and Cancel is asked between samples."""
+    image = sparse_image(FH3_CHUNKS)
+    uses = [infer.HandlerUse(0x1150, 0x1150, 0x1227, 0x1FFD0)] * 32
+    owner = _owner([(0x1150, 0x1227, 0x1150)])
+    calls: list[int] = []
+
+    def counted(rva: int) -> bool:
+        calls.append(rva)
+        return _code(rva)
+
+    single = infer.plausible_kinds(image, uses[0], owner=owner, is_code=counted)
+    once = len(calls)
+    calls.clear()
+    result = infer.infer_handler_kind(image, uses, owner=owner, is_code=counted)
+    assert single == {"cxx3"} and result.kind == "cxx3" and result.votes["cxx3"] == 32
+    calls_before = len(calls)
+    calls.clear()
+    infer._cxx3(image, uses[0], owner, counted)
+    fh3_calls = len(calls)
+    assert fh3_calls > 0 and calls_before == 32 * once - 31 * fh3_calls  # the FH3 check ran for the first use only
+    asked: list[int] = []
+    stopped = infer.infer_handler_kind(image, uses, owner=owner, is_code=_code, cancelled=lambda: asked.append(1) or len(asked) > 3)
+    assert stopped.kind == "unknown" and stopped.samples == 3 and len(asked) == 4
+
+
+def test_code_checks_of_a_long_table_are_sampled():
+    calls: list[int] = []
+    addresses = list(range(0x1000, 0x1000 + 100_000)) + [0x1000] * 5
+
+    def counted(rva: int) -> bool:
+        calls.append(rva)
+        return True
+
+    assert infer._all_code(addresses, counted)
+    assert len(calls) == infer.MAX_CODE_CHECKS and calls[0] == 0x1000 and len(set(calls)) == len(calls)
+    assert not infer._all_code([0x10, 0x20], lambda rva: rva != 0x20)
+    assert infer._all_code([], lambda rva: False)
 
 
 def test_infer_fh3_and_gnu_seh():

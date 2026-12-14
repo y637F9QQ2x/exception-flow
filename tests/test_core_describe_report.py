@@ -260,6 +260,23 @@ def test_render_csv_quotes_bare_carriage_returns():
     assert '"' not in plain  # rows without line breaks keep the minimal quoting
 
 
+def test_render_csv_neutralises_formula_cells():
+    """Names from the binary starting with = + - @ TAB CR must not reach a cell as a live formula."""
+    import csv
+    import io
+
+    from exception_flow.core.report import render_csv
+
+    region = TryRegion(0x1010, 0x1020, [Handler(0x1030, "catch", '=HYPERLINK("http://x","y")')], "msvc-fh4", 0x1000, 1)
+    for lead in ("=", "+", "-", "@", "\t", "\r"):
+        rows = list(csv.reader(io.StringIO(render_csv([region], {0x1000: lead + "cmd|x"}.get), newline="")))
+        assert rows[1][1] == "'" + lead + "cmd|x"
+    assert rows[1][9] == "'=HYPERLINK(\"http://x\",\"y\")"
+    assert all(not cell.startswith(("=", "+", "-", "@", "\t", "\r")) for cell in rows[1])
+    plain = list(csv.reader(io.StringIO(render_csv([TryRegion(0x1010, 0x1020, [Handler(0x1030, "catch", "int")], "msvc-fh4", 0x1000, 1)], {0x1000: "main"}.get))))
+    assert plain[1][1] == "main" and plain[1][9] == "int"  # ordinary names are unchanged
+
+
 def test_render_structure():
     assert render_structure("UNWIND_INFO at 0x10", ["a", "b ``` c"]) == "# UNWIND_INFO at 0x10\n\n```\na\nb ''' c\n```\n"
 

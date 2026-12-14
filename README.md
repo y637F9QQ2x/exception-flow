@@ -120,7 +120,7 @@ commands are also in the right-click menu.
 | Recover Exception Handlers | recovers, annotates (one undo step) and shows the report |
 | Recover Exception Handlers (Report Only) | recovers and shows the report without changing the view |
 | Show Last Report | reopens the newest result: the stored one of the last Recover run, or a Report Only result made after it |
-| Export Regions... | saves the regions of that newest result as JSON (with the statistics and whether they were applied) or CSV (one row per handler) |
+| Export Regions... | saves the regions of that newest result as JSON (with the statistics and whether they were applied) or CSV (one row per handler; a function name, type or description cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'` so spreadsheet programs keep it as text) |
 | Remove Annotations... | removes every `[exception-flow]` comment line, the tags and the code references, and optionally the functions it created |
 | Show Handlers for This Function | the regions of that newest result that protect the function, and those whose handler is in it (needs a Recover or Report Only run) |
 | Show Exception Metadata for This Function | decodes the function's unwind entry (or FDE, `__unwind_info` entry, `.ARM.exidx` entry or x86 table, including the FuncInfo an x86 C++ function's `__ehhandler$` stub loads) and the tables it leads to |
@@ -281,7 +281,10 @@ records of each table, chain depths and the records decoded for one table; the
 state runs the try blocks and unwind or scope chains of one MSVC table cover,
 the action records the call sites of one LSDA reference and the
 exception-specification entries it holds; demangled names (4096 characters);
-the regions one run collects (500,000; the rest are dropped with a note); and
+the regions one run collects (500,000), their handler entries (2,000,000) and
+the characters of the type and personality names they refer to (67,108,864;
+the rest are dropped with a note); the landing pads of one LSDA searched for catch
+blocks (4096); and
 the size of the PE image and of the DWARF, Mach-O and EHABI sections that are
 read (Maximum Image Size). Code is scanned in 1 MiB windows, and a running
 recovery checks for cancellation between tables. The plugin makes no network

@@ -137,6 +137,42 @@ def test_sort_regions_is_deterministic_and_deduplicates():
     assert [r.handlers[0].addr for r in sort_regions(same_range)] == [3, 9]
 
 
+def test_sort_regions_matches_the_text_keyed_order():
+    """Ties on sort_key (regions differing only in personality, flags or enclosing) still order by JSON text."""
+    import random
+
+    rng = random.Random(7)
+    regions = [
+        TryRegion(rng.choice((0x10, 0x20)), 0x40, [Handler(rng.choice((1, 2)), "catch", rng.choice((None, "int")))],
+                  "msvc-fh3", 0x10, rng.choice((None, 0, 1)), personality=rng.choice((None, "b", "a", "__gxx")),
+                  flags=rng.choice(((), ("ehs",))), enclosing=rng.choice((None, 0)))
+        for _ in range(400)
+    ]  # fmt: skip
+    old: dict[str, TryRegion] = {}
+    for region in regions:
+        old.setdefault(json.dumps(region.to_dict(), sort_keys=True), region)
+    expected = [region for _, region in sorted(old.items(), key=lambda item: (item[1].sort_key(), item[0]))]
+    assert sort_regions(regions) == expected and sort_regions(list(reversed(regions))) == expected
+
+
+def test_sort_regions_does_not_keep_a_text_copy_per_region():
+    """Many regions repeating one long shared type name: no full JSON text is kept per region."""
+    import tracemalloc
+
+    name = "N" * 4000  # one string, shared by every handler below
+    regions = [TryRegion(0x1000 + 0x10 * index, 0x1008 + 0x10 * index, [Handler(0x2000 + h, "catch", name) for h in range(512)],
+                         "msvc-fh3", 0x1000, index)
+               for index in range(16)]  # fmt: skip
+    tracemalloc.start()
+    try:
+        ordered = sort_regions(regions)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert ordered == regions
+    assert peak < 12 * 1024 * 1024  # the old dictionary of JSON texts held about 16 x 2 MB
+
+
 def test_handler_kinds_are_complete():
     assert set(HANDLER_KINDS) == {"except", "finally", "catch", "catch_all", "cleanup", "exception_spec"}
     for kind in HANDLER_KINDS:

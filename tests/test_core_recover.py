@@ -357,6 +357,21 @@ def test_immediate_sites_and_stub_owner():
     assert stub_owner({0x401000: [0x401004]}, 0x401010) is None  # a reference from inside the stub does not count
 
 
+def test_immediate_sites_for_stubs_keep_bounded_lists():
+    """Code full of 0x68 bytes: every offset pushes one value; only the users stub_owner can pick are kept."""
+    base = 0x68680000
+    value = 0x68686868
+    code = b"\x68" * 30000  # straddles the value: users below it, inside its 96-byte window and above it
+    full = immediate_sites(code, base)
+    bounded = immediate_sites(code, base, stub_reach=96)
+    assert len(full[value]) > 29000 and len(bounded[value]) == 99
+    assert sorted(bounded[value]) == [base] + list(range(value, value + 97)) + [value + 97]
+    for stub_site in range(value - 4, value + 200):
+        assert stub_owner(bounded, stub_site) == stub_owner(full, stub_site)
+    above = immediate_sites(b"\x68" + struct.pack("<I", 0x500000) + b"\x68" + struct.pack("<I", 0x500000), 0x600000, stub_reach=96)
+    assert above == {0x500000: [0x600000]}  # only the lowest user above the window is kept
+
+
 def test_x86_kat_patterns():
     """The real ``push table; call __SEH_prolog4`` and ``mov eax, FuncInfo; jmp ___CxxFrameHandler3`` sequences."""
     image = sparse_image(X86_CHUNKS)

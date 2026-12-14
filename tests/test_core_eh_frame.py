@@ -352,6 +352,28 @@ def test_record_cap():
         parse_eh_frame_section(data, 0, max_records=2)
 
 
+def test_record_cap_can_truncate_instead_of_raising():
+    """With cap_records the first max_records records survive and the result says it was capped."""
+    data = GCC_CIE * 3
+    capped = parse_eh_frame_section(data, 0, max_records=2, cap_records=True)
+    assert len(capped.cies) == 2 and capped.capped and not capped.cancelled
+    assert not parse_eh_frame_section(data, 0, max_records=3, cap_records=True).capped
+
+
+def test_errors_go_to_on_error_without_being_kept():
+    """A section or offset list full of bad records hands each problem to on_error and keeps none."""
+    bad = b"\x01\x00\x00\x00\xff"  # a 1-byte record body: its CIE id read runs past the record
+    data = bad * 50
+    seen: list[int] = []
+    parsed = parse_eh_frame_section(data, 0, on_error=lambda error: seen.append(error.offset))
+    assert parsed.errors == [] and seen == [5 * index for index in range(50)]
+    assert len(parse_eh_frame_section(data, 0).errors) == 50  # without on_error the list is unchanged
+    listed: list[int] = []
+    fdes, errors = ehf.parse_fdes(data, range(0, 250, 5), EncodingContext(data_addr=0), on_error=lambda offset, exc: listed.append(offset))
+    assert fdes == [] and errors == [] and listed == list(range(0, 250, 5))
+    assert len(ehf.parse_fdes(data, range(0, 250, 5), EncodingContext(data_addr=0))[1]) == 50
+
+
 def test_cie_pointer_to_terminator_or_fde():
     data = bytes(4) + GCC_CIE
     data += record(fde_body(len(data), 4, 0x1000, 0x10))

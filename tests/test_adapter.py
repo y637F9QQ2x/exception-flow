@@ -329,6 +329,135 @@ def test_eh_frame_record_errors_and_cancellation():
     assert adapter.collect(ef_views.elf_x64(), progress=adapter.Progress(None, lambda: True)).cancelled
 
 
+def test_eh_frame_record_cap_keeps_the_records_read(monkeypatch):
+    """More .eh_frame records than the cap: the first ones are kept and the cap is noted, nothing is lost."""
+    monkeypatch.setattr(adapter.eh_frame, "MAX_RECORDS", 2)
+    result = adapter.collect(ef_views.elf_x64())
+    assert not any("more than" in error for error in result.errors)
+    assert any("Only the first 2 .eh_frame records were examined" in note for note in result.notes)
+
+
+def test_one_failing_dwarf_collector_does_not_skip_the_others(monkeypatch):
+    calls: list[str] = []
+
+    def broken(*_args):
+        raise adapter.ParseError(".eh_frame has more than 1048576 records", 0)
+
+    monkeypatch.setattr(adapter, "_collect_eh_frame", broken)
+    monkeypatch.setattr(adapter, "_collect_compact_unwind", lambda *_args: calls.append("compact"))
+    monkeypatch.setattr(adapter, "_collect_arm_ehabi", lambda *_args: calls.append("arm"))
+    result = adapter.collect(ef_views.elf_x64())
+    assert calls == ["compact", "arm"]
+    assert result.errors == [".eh_frame: .eh_frame has more than 1048576 records (at offset 0x0)"]
+
+
+def test_eh_frame_problems_are_counted_but_bounded(monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_ERRORS", 1)
+    view = ef_views.elf_x64()
+    view.write(ef_views.EH_FRAME + 4 + 4, b"\x02")  # three records that use a bad CIE
+    result = adapter.collect(view)
+    assert result.errors == [".eh_frame record at 0x402000: bad CIE at 0x0: unsupported CIE version 2"]
+    assert result.stats["problems"] == 3
+
+
+def _parse_spy(monkeypatch) -> list[dict]:
+    """Record the keyword arguments of every .eh_frame section and FDE-list parse the adapter makes."""
+    calls: list[dict] = []
+    section, fdes = adapter.eh_frame.parse_eh_frame_section, adapter.eh_frame.parse_fdes
+
+    def spy_section(*args, **kwargs):
+        calls.append({"parse": "section", **kwargs})
+        return section(*args, **kwargs)
+
+    def spy_fdes(*args, **kwargs):
+        calls.append({"parse": "fdes", **kwargs})
+        return fdes(*args, **kwargs)
+
+    monkeypatch.setattr(adapter.eh_frame, "parse_eh_frame_section", spy_section)
+    monkeypatch.setattr(adapter.eh_frame, "parse_fdes", spy_fdes)
+    return calls
+
+
+def test_function_metadata_eh_frame_record_cap_and_bounded_problems(monkeypatch):
+    """Show Exception Metadata: more .eh_frame records than the cap are scanned up to the cap, not a failure,
+    and no parse keeps one error object per bad record or listed offset."""
+    calls = _parse_spy(monkeypatch)
+    elf = ef_views.elf_x64()
+    plain = adapter.describe_function(elf, elf.get_function_at(ef_views.FUNC))[1]
+    assert plain[0] == "FDE at 0x402020: 0x401130-0x401190" and not any("limit" in line for line in plain)
+    assert calls and all(call["on_error"] is not None for call in calls)
+    assert all(call["cap_records"] for call in calls if call["parse"] == "section")
+    monkeypatch.setattr(adapter.eh_frame, "MAX_RECORDS", 2)  # the CIE and the function's FDE
+    lines = adapter.describe_function(elf, elf.get_function_at(ef_views.FUNC))[1]
+    assert lines == [".eh_frame: only the first 2 records were scanned (limit)", ""] + plain
+    monkeypatch.setattr(adapter.eh_frame, "MAX_RECORDS", 1)  # the CIE only: no FDE, and no lookup table
+    assert adapter.describe_function(elf, elf.get_function_at(ef_views.FUNC))[1] == [
+        ".eh_frame: only the first 1 records were scanned (limit)"
+    ]
+    hdr = ef_views.elf_without_sections()  # the lookup table still finds the FDE past the cap
+    lines = adapter.describe_function(hdr, hdr.get_function_at(ef_views.FUNC))[1]
+    assert lines[0] == ".eh_frame: only the first 1 records were scanned (limit)"
+    assert "FDE at 0x402020: 0x401130-0x401190" in lines
+    monkeypatch.setattr(adapter.eh_frame, "MAX_RECORDS", 1 << 20)
+    broken_fde = ef_views.elf_without_sections(corrupt=True)
+    broken = broken_fde.define_function(ef_views.BAD_FUNC, ef_views.BAD_FUNC + 0x10, "bad")
+    calls.clear()  # the fixture parses the section itself
+    assert adapter.describe_function(broken_fde, broken)[1][0].startswith("FDE 0x402035 (listed in .eh_frame_hdr): truncated")
+    assert [call["parse"] for call in calls] == ["section", "fdes"] and all(call["on_error"] for call in calls)
+    monkeypatch.setattr(adapter, "MAX_ERRORS", 0)  # the problems past the first MAX_ERRORS are only counted
+    assert adapter.describe_function(broken_fde, broken)[1] == ["... 1 more FDEs listed in .eh_frame_hdr could not be read (limit)"]
+
+
+def test_parse_here_lsda_eh_frame_record_cap(monkeypatch):
+    """Parse Here > LSDA: the FDE search stops at the record cap instead of failing, and keeps no errors."""
+    calls = _parse_spy(monkeypatch)
+    elf = ef_views.elf_x64()
+    assert adapter._lsda_function(elf, ef_views.EXCEPT_TABLE, adapter.Options()) == (ef_views.FUNC, False)
+    assert calls[-1]["on_error"] is not None and calls[-1]["cap_records"]
+    assert adapter._lsda_function(elf, ef_views.BAD_LSDA, adapter.Options()) == (ef_views.BAD_FUNC, False)
+    assert adapter._lsda_function(elf, 0x402300, adapter.Options()) == (None, False)  # no FDE points there
+    monkeypatch.setattr(adapter.eh_frame, "MAX_RECORDS", 2)  # the FDE is the second record: still found
+    assert adapter._lsda_function(elf, ef_views.EXCEPT_TABLE, adapter.Options()) == (ef_views.FUNC, False)
+    monkeypatch.setattr(adapter.eh_frame, "MAX_RECORDS", 1)
+    assert adapter._lsda_function(elf, ef_views.EXCEPT_TABLE, adapter.Options()) == (None, True)
+    lines = adapter.describe_at(elf, ef_views.EXCEPT_TABLE, "lsda")[1]
+    assert lines[0] == ("no FDE among the first 1 .eh_frame records (limit) points at this LSDA: call-site offsets are "
+                        "shown from 0")  # fmt: skip
+    assert lines[1].startswith("LSDA at 0x402100: region start 0x0")
+
+
+def test_section_cache_holds_a_bounded_total():
+    """Many sections, each under the per-read limit: the cache keeps at most twice `limit` bytes of them."""
+    assert adapter.SECTION_CACHE_BUDGET == 2
+    view = bn.FakeBinaryView(bytes(range(256)) * 64, start=0x10000)
+    for index in range(8):
+        view.add_section(bn.FakeSection(f".s{index}", 0x10000 + 0x800 * index, 0x800))
+    windows = adapter._SectionCache(view, limit=0x1000)
+    for index in range(8):
+        start, data = windows.window(0x10000 + 0x800 * index + 4)
+        assert start == 0x10000 + 0x800 * index and data == view.read(start, 0x800)
+    assert windows.held <= 0x2000 and sum(len(data) for _, data in windows.cache.values()) == windows.held
+    assert sorted(windows.cache) == [0x12000, 0x12800, 0x13000, 0x13800]  # the four most recently used
+    assert windows.window(0x12000) == (0x12000, view.read(0x12000, 0x800))  # a hit refreshes it
+    assert windows.window(0x10010) == (0x10000, view.read(0x10000, 0x800))  # a dropped one is read again
+    assert sorted(windows.cache) == [0x10000, 0x12000, 0x13000, 0x13800] and windows.held == 0x2000
+
+
+def test_section_cache_reads_two_large_sections_used_in_turn_once(monkeypatch):
+    """Two sections, each under the limit but together over it, used alternately: each is read only once."""
+    view = bn.FakeBinaryView(bytes(range(256)) * 64, start=0x10000)
+    view.add_section(bn.FakeSection(".a", 0x10000, 0xC00))
+    view.add_section(bn.FakeSection(".b", 0x11000, 0xC00))
+    reads: list[int] = []
+    real = adapter._read
+    monkeypatch.setattr(adapter, "_read", lambda bv, addr, size: reads.append(addr) or real(bv, addr, size))
+    windows = adapter._SectionCache(view, limit=0x1000)
+    for _ in range(5):
+        assert windows.window(0x10010) == (0x10000, view.read(0x10000, 0xC00))
+        assert windows.window(0x11010) == (0x11000, view.read(0x11000, 0xC00))
+    assert reads == [0x10000, 0x11000] and windows.held == 0x1800
+
+
 def test_unsupported_views():
     raw = bn.FakeBinaryView(bytes(16))
     result = adapter.collect(raw)

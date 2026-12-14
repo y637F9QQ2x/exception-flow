@@ -17,7 +17,7 @@ into :class:`Block`/:class:`PadBlock` values first.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 
 __all__ = [
     "Block",
@@ -27,6 +27,7 @@ __all__ = [
     "StateStore",
     "chain_runs",
     "decode_state_store",
+    "index_pad_blocks",
     "locate_catch_blocks",
     "propagate_states",
 ]
@@ -184,8 +185,13 @@ class _Path:
         self.key = (self.block, self.registers, self.equal, self.excluded)
 
 
+def index_pad_blocks(blocks: Iterable[PadBlock]) -> dict[int, PadBlock]:
+    """``{start: block}`` for :func:`locate_catch_blocks` (the last block wins for a repeated start)."""
+    return {block.start: block for block in blocks}
+
+
 def locate_catch_blocks(
-    blocks: Sequence[PadBlock],
+    blocks: Sequence[PadBlock] | Mapping[int, PadBlock],
     pad: int,
     selector: str,
     filters: Iterable[int],
@@ -201,9 +207,11 @@ def locate_catch_blocks(
     ``is_begin_catch``) belongs to the filter it was tested equal to, or to
     the only filter its failed tests leave.  The catch begins at the target
     of the last deciding branch (the pad itself when nothing was tested).
+    ``blocks`` may be a prebuilt ``{start: block}`` index, so that many pads
+    of one function do not each rebuild it.
     """
     wanted = frozenset(filters)
-    by_start = {block.start: block for block in blocks}
+    by_start = blocks if isinstance(blocks, Mapping) else index_pad_blocks(blocks)
     found: dict[int, int] = {}
     stack = [_Path(pad, frozenset((selector,)), None, frozenset(), pad)]
     seen: set[tuple] = set()

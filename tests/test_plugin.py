@@ -546,6 +546,38 @@ def test_decoding_and_removal_run_as_cancellable_tasks(commands):
     assert bn.log.find("info", "removed comments at 9 address(es)")
 
 
+def test_stored_result_commands_run_as_cancellable_tasks(commands, tmp_path, monkeypatch):
+    """Show Last Report, Export Regions and Show Handlers load and render a stored result off the UI thread."""
+    view = ef_views.pe_x64_fh4()
+    commands[RECOVER]["action"](view)
+    bn.reports.clear()
+    first = len(bn.BackgroundTaskThread.started)
+    commands[SHOW]["action"](view)
+    bn.queue_answers("get_save_filename_input", str(tmp_path / "out.json"))
+    path = commands[EXPORT]["action"](view)
+    commands[FUNCTION]["action"](view, view.get_function_at(B + FH4_KAT_SEH))
+    started = bn.BackgroundTaskThread.started[first:]
+    assert [type(task).__name__ for task in started] == ["_ResultTask"] * 3
+    assert all(task.can_cancel and task.finished for task in started) and started[1].value == path
+    assert len(bn.reports) == 2 and len(json.loads(open(path, encoding="utf-8").read())["regions"]) == 4
+    real_latest = plugin._latest
+
+    def cancel_then_load(bv):  # Cancel pressed while the result loads: nothing is shown or written
+        bn.BackgroundTaskThread.started[-1].cancelled = True
+        return real_latest(bv)
+
+    monkeypatch.setattr(plugin, "_latest", cancel_then_load)
+    bn.reports.clear()
+    commands[SHOW]["action"](view)
+    commands[FUNCTION]["action"](view, view.get_function_at(B + FH4_KAT_SEH))
+    bn.queue_answers("get_save_filename_input", str(tmp_path / "cancelled.json"))
+    assert commands[EXPORT]["action"](view) is None and not (tmp_path / "cancelled.json").exists()
+    assert bn.reports == []
+    monkeypatch.setattr(plugin, "_latest", lambda bv: (_ for _ in ()).throw(RuntimeError("boom")))
+    commands[SHOW]["action"](view)
+    assert bn.log.find("error", "_show_last failed") and bn.log.find("error", "RuntimeError: boom")
+
+
 def test_decoding_errors_are_reported_from_the_task(commands):
     view = ef_views.elf_x64()
     task = commands[parse_command("DWARF LSDA")]["action"](view, ef_views.BAD_LSDA)
