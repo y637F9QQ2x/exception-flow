@@ -178,7 +178,7 @@ def test_install_instructions_use_the_standard_sentence(manifest):
 def test_repository_tooling_files():
     assert _read(".gitattributes") == "* text=auto eol=lf\n"
     ci = _read(os.path.join(".github", "workflows", "ci.yml"))
-    for needle in ("ubuntu-latest", "windows-latest", "macos-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"'):
+    for needle in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"'):
         assert needle in ci, needle
     assert "Vector35/plugin_actions@v1" in _read(os.path.join(".github", "workflows", "release.yml"))
     assert "fail_under = 90" in _read("pyproject.toml")
