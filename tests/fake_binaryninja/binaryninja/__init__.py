@@ -575,9 +575,24 @@ class FakeArchitecture:
         self.address_size = address_size
         self.endianness = endianness
         self.regs = _Registers(name)
+        self.max_instr_length = 16
+        self.instruction_lengths: dict[int, int] = {}
+        """Lengths ``get_instruction_info`` reports by address; an address not listed decodes to ``None``."""
+
+    def get_instruction_info(self, data: bytes, addr: int) -> InstructionInfo | None:
+        if not data or addr not in self.instruction_lengths:
+            return None
+        return InstructionInfo(self.instruction_lengths[addr])
 
     def __repr__(self) -> str:
         return f"<arch: {self.name}>"
+
+
+class InstructionInfo:
+    """Mirror of ``binaryninja.architecture.InstructionInfo`` (only ``length`` is modelled)."""
+
+    def __init__(self, length: int = 0) -> None:
+        self.length = length
 
 
 class FakeSegment:

@@ -361,8 +361,8 @@ class RecoverTask(bn.BackgroundTaskThread):
                 )
             else:
                 bn.log_info(f"{TITLE}: {found}, {result.problem_count} problem(s) (report only; nothing was changed)")
-            for note in result.notes:
-                bn.log_info(f"{TITLE}: {note}")
+            for note in result.notes:  # a limit that cut the work or dropped data is a warning
+                (bn.log_warn if result.is_warning(note) else bn.log_info)(f"{TITLE}: {note}")
             if self.show_report:
                 title = f"{TITLE} report" if self.apply else PREVIEW_TITLE
                 _show_result(self.bv, result, title)

@@ -162,7 +162,9 @@ applied, and the regions grouped by function.
   when a DWARF catch clause was located behind its pad, *object at frame+N* is
   the caught or destroyed object and *resumes at* the MSVC continuation address.
 
-The report shows up to 2000 regions; Export Regions saves all of them.
+The report shows up to 2000 regions; Export Regions saves all of them. The view
+keeps at most 200,000 regions of a run, so after the database is reopened Show
+Last Report and Export Regions see at most that many (the report says so).
 
 ## Settings
 
@@ -201,6 +203,10 @@ The settings are under **Settings > Exception Flow**.
 * Not supported: ARM64EC/ARM64X hybrid images (their x64 code is not
   distinguished), 32-bit ARM PE (`ARMNT`) unwind data, `.debug_frame`, SjLj
   exception tables and .NET metadata.
+* Delphi and C++Builder x86 binaries are not recognised: their RTL registers
+  SEH frames inline (`push handler; push fs:[0]; mov fs:[0], esp`) with
+  handlers such as `@HandleFinally`, `@HandleAnyException` and
+  `@HandleOnException`, which this plugin does not decode.
 * Hostile or damaged tables are bounded rather than followed to the end: see
   the limits listed under Development. When a limit cuts the work, the report
   says so in its notes and statistics.
@@ -286,7 +292,14 @@ the characters of the type and personality names they refer to (67,108,864;
 the rest are dropped with a note); the landing pads of one LSDA searched for catch
 blocks (4096); and
 the size of the PE image and of the DWARF, Mach-O and EHABI sections that are
-read (Maximum Image Size). Code is scanned in 1 MiB windows, and a running
+read (Maximum Image Size). Applying a result is capped as well: comments on at
+most 100,000 addresses, 16 lines per comment, 100,000 tags and 50,000 code
+references. The view stores at most 200,000 regions of a run and the report
+lists at most 200 problems and 40 notes, plus 40 more for notes about limits
+(the rest are counted in a "further note(s) not shown" line); notes about a
+limit are also logged as warnings. Parse Here shows at most 256 rows per table
+and 2000 lines per structure, and Show Exception Metadata stops decoding at
+20,000 report lines. Code is scanned in 1 MiB windows, and a running
 recovery checks for cancellation between tables. The plugin makes no network
 connections, starts no processes and evaluates no data as code.
 

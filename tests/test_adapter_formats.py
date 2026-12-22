@@ -443,6 +443,116 @@ def test_x86_level_count_comes_from_the_code():
     assert levels == [(0, False), (1, False), (2, True)]  # level 2 is never entered: whole function, flagged
 
 
+def _decodable(view: bn.FakeBinaryView, *functions: bn.FakeFunction) -> None:
+    """Let the fake architecture decode every instruction of ``functions`` (the lengths their blocks list)."""
+    for function in functions:
+        for block in function.basic_blocks:
+            address = block.start
+            for length in block.lengths:
+                view.arch.instruction_lengths[address] = length
+                address += length
+
+
+def test_x86_instruction_lengths_come_from_the_architecture_without_rendering_text(monkeypatch):
+    view = ef_views.pe_x86()
+    seh, cxx = _kat_seh_blocks(view), _kat_cxx_blocks(view)
+    rendered = {function.start: [adapter._x86_state_runs(view, function, initial)]
+                for function, initial in ((seh, -2), (cxx, -1))}  # fmt: skip
+    expected = [(r.start_addr, r.end_addr, r.state) for r in adapter.collect(view, adapter.Options(include_cleanups=True)).regions]
+    assert all(runs for (runs,) in rendered.values())
+    _decodable(view, seh, cxx)
+
+    def no_text(self):
+        raise AssertionError("the block's disassembly text was rendered")
+
+    monkeypatch.setattr(bn.FakeBasicBlock, "__iter__", no_text)
+    for function, initial in ((seh, -2), (cxx, -1)):
+        assert adapter._x86_state_runs(view, function, initial) == rendered[function.start][0]
+    regions = adapter.collect(view, adapter.Options(include_cleanups=True)).regions
+    assert [(r.start_addr, r.end_addr, r.state) for r in regions] == expected  # the same ranges either way
+
+
+def test_x86_instruction_lengths_fall_back_to_the_block():
+    view = ef_views.pe_x86()
+    block = bn.FakeBasicBlock(0x401000, [2, 5, 5])
+    code = bytes(12)
+    assert list(adapter._instructions(block, code, view.arch)) == [(0x401000, 2), (0x401002, 5), (0x401007, 5)]  # no lengths
+    view.arch.instruction_lengths.update({0x401000: 2, 0x401002: 5})  # the last one cannot be decoded: the block decides
+    assert list(adapter._instructions(block, code, view.arch)) == [(0x401000, 2), (0x401002, 5), (0x401007, 5)]
+    view.arch.instruction_lengths[0x401007] = 5
+    assert adapter._decoded_lengths(block, code, view.arch) == [(0x401000, 2), (0x401002, 5), (0x401007, 5)]
+    assert adapter._decoded_lengths(block, code[:4], view.arch) is None  # fewer bytes than the block
+    assert adapter._decoded_lengths(block, code, object()) is None  # no get_instruction_info
+
+    class Odd:
+        max_instr_length = 0  # nonsense: 16 bytes are offered, as the default
+
+        def __init__(self, length):
+            self.length = length
+            self.seen = []
+
+        def get_instruction_info(self, data, addr):
+            self.seen.append(len(data))
+            if self.length == "raise":
+                raise RuntimeError
+            return None if self.length is None else bn.InstructionInfo(self.length)
+
+    odd = Odd(4)
+    assert adapter._decoded_lengths(bn.FakeBasicBlock(0x401000, [20, 4]), bytes(24), odd) == [(0x401000, 4), (0x401004, 4),
+                                                                                             (0x401008, 4), (0x40100C, 4),
+                                                                                             (0x401010, 4), (0x401014, 4)]  # fmt: skip
+    assert odd.seen == [16, 16, 16, 12, 8, 4]  # at most max_instr_length bytes, never past the block's end
+    for length in (None, 0, True, "raise"):
+        assert adapter._decoded_lengths(block, code, Odd(length)) is None
+
+    class BadBlock:
+        start = "x"
+        end = 0
+
+    assert adapter._decoded_lengths(BadBlock(), code, odd) is None
+
+    class NoArch:
+        @property
+        def arch(self):
+            raise RuntimeError
+
+    assert adapter._block_arch(None, NoArch(), NoArch()) is None
+    assert adapter._block_arch(view, NoArch(), block) is view.arch
+
+
+def test_x86_state_analysis_polls_for_a_cancel(monkeypatch):
+    view = ef_views.pe_x86()
+    function = _kat_seh_blocks(view)
+    polls: list[int] = []
+
+    def cancelled():
+        polls.append(1)
+        return False
+
+    monkeypatch.setattr(adapter, "STATE_BLOCK_POLL", 2)
+    runs = adapter._x86_state_runs(view, function, -2, cancelled)
+    assert runs and runs == adapter._x86_state_runs(view, function, -2) and len(polls) == 4  # blocks 0, 2, 4 and 6
+    assert adapter._x86_state_runs(view, function, -2, lambda: True) == []
+    calls = 0
+
+    def cancel_during_analysis():  # nothing is cancelled until the state analysis of the first function polls
+        nonlocal calls
+        calls += 1
+        return calls > 3
+
+    real_runs = adapter._x86_state_runs
+
+    def spy(bv, fn, initial, cancelled=None):
+        assert cancelled is not None
+        return real_runs(bv, fn, initial, cancel_during_analysis)
+
+    monkeypatch.setattr(adapter, "_x86_state_runs", spy)
+    result = adapter.Recovery()
+    progress = adapter.Progress(None, lambda: calls > 3)
+    adapter._collect_pe_x86(view, adapter.Options(), result, progress)
+    assert result.cancelled and calls > 3
+
+
 def test_x86_state_helpers_tolerate_odd_functions():
     view = ef_views.pe_x86()
 
@@ -673,6 +783,27 @@ def test_remove_annotations_reports_progress_and_can_be_cancelled(monkeypatch):
     phases = [text for index, text in enumerate(texts) if text not in texts[:index]]
     assert phases == [f"Exception Flow: removing {label}..." for label in ("comments", "tags", "code references", "names",
                                                                             "functions")]  # fmt: skip
+
+
+def test_removing_the_previous_run_reports_progress_and_can_be_cancelled(monkeypatch):
+    view = ef_views.pe_x64_fh4()
+    adapter.apply_recovery(view, adapter.collect(view))
+    comments, stored = dict(view.comments), dict(view.metadata_store)
+    tags = (list(view.data_tags), {f.start: list(f.address_tags) for f in view.functions})
+    refs = {f.start: list(f.user_code_refs) for f in view.functions}
+    monkeypatch.setattr(adapter, "APPLY_PROGRESS_EVERY", 1)
+    texts: list[str] = []
+    cancelling = adapter.Progress(texts.append, lambda: True)
+    assert adapter.apply_recovery(view, adapter.Recovery(), progress=cancelling) == {"cancelled": 1}
+    assert texts == ["Exception Flow: applying previous comments..."]  # cancelled while the old run was removed
+    assert view.comments == comments and view.metadata_store == stored  # the undo group rolled everything back
+    assert (list(view.data_tags), {f.start: list(f.address_tags) for f in view.functions}) == tags
+    assert {f.start: list(f.user_code_refs) for f in view.functions} == refs
+    texts.clear()
+    applied = adapter.apply_recovery(view, adapter.Recovery(), progress=adapter.Progress(texts.append))
+    assert applied["stale comments removed"] == 9 and view.comments == {}
+    phases = [text for index, text in enumerate(texts) if text not in texts[:index]]
+    assert phases == [f"Exception Flow: applying previous {label}..." for label in ("comments", "tags", "code references")]
 
 
 def test_tags_on_data_and_failures():

@@ -502,6 +502,55 @@ def test_errors_are_capped():
     assert len(result.errors) == adapter.MAX_ERRORS and result.stats["problems"] == adapter.MAX_ERRORS + 5
 
 
+def test_notes_keep_room_for_limits_and_count_the_rest():
+    result = adapter.Recovery()
+    for index in range(adapter.MAX_NOTES):
+        result.note(f"n{index}")
+    result.note("n0")  # a repeat is not counted
+    assert len(result.notes) == adapter.MAX_NOTES and result.notes_dropped == 0
+    result.note("late")
+    result.note("later")
+    assert result.notes[-1] == "2 further note(s) not shown." and result.notes_dropped == 2
+    assert result.is_warning(result.notes[-1]) and not result.is_warning("n0")
+    result.capped("code references", 50_000)  # a limit is still kept, before the "not shown" line
+    assert result.notes[-2:] == ["Only the first 50000 code references were examined (limit).", "2 further note(s) not shown."]
+    assert result.is_warning(result.notes[-2]) and result.stats["code references limit reached"] == 1
+    result.note("again", warn=False)
+    assert result.notes[-1] == "3 further note(s) not shown." and len(result.notes) == adapter.MAX_NOTES + 2
+    for index in range(adapter.MAX_NOTES + 3):
+        result.note(f"cap {index}", warn=True)
+    assert len(result.notes) == 2 * adapter.MAX_NOTES + 1  # limits have MAX_NOTES places of their own
+    assert result.notes[-1] == "7 further note(s) not shown." and result.notes_dropped == 7  # 39 of the 43 fit
+    fresh = adapter.Recovery()
+    for index in range(adapter.MAX_NOTES):
+        fresh.note(f"n{index}")
+    fresh.capped("tags", 10, 12)  # no note was dropped yet: the limit is appended
+    assert fresh.notes[-1] == "Only the first 10 tags of 12 were examined (limit)." and fresh.notes_dropped == 0
+
+
+def test_dropped_regions_and_stored_notes_are_warnings(monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_COLLECTED_REGIONS", 2)
+    result = adapter.Recovery()
+    result.add([TryRegion(0x401000, 0x401010, [Handler(0x401100, "finally")], "x64-seh")] * 3)
+    note = "Only the first 2 regions were collected; the rest were dropped."
+    assert result.notes == [note] and result.is_warning(note)
+    view = ef_views.pe_x64_fh4()
+    stored = adapter.Recovery(regions=[])
+    for index in range(adapter.MAX_NOTES + 2):
+        stored.note(f"n{index}")
+    for index in range(3):
+        stored.note(f"cap {index}", warn=True)
+    adapter.store_recovery(view, stored)
+    loaded = adapter.load_recovery(view)
+    assert loaded.notes == stored.notes and loaded.notes_dropped == 2 and len(loaded.notes) == adapter.MAX_NOTES + 4
+    loaded.note("one more")  # the "not shown" line read back keeps counting
+    assert loaded.notes[-1] == "3 further note(s) not shown."
+    summary = json.loads(view.query_metadata(adapter.METADATA_SUMMARY))
+    summary["notes"] = [f"x{index}" for index in range(500)]
+    view.store_metadata(adapter.METADATA_SUMMARY, json.dumps(summary))
+    assert len(adapter.load_recovery(view).notes) == 2 * adapter.MAX_NOTES + 1  # a corrupt summary stays bounded
+
+
 def test_comment_line_cap_and_views_without_transactions():
     regions = [TryRegion(0x401000 + i, 0x401100, [Handler(0x401200, "catch", f"T{i}")], "msvc-fh3") for i in range(20)]
 

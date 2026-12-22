@@ -38,7 +38,7 @@ def _candidates():
 API = next((p / "binaryninja" for p in _candidates() if (p / "binaryninja" / "binaryview.py").is_file()), None)
 pytestmark = pytest.mark.skipif(API is None, reason="no Binary Ninja Python API sources found")
 
-FAKE_CLASSES = {"Function": "FakeFunction"}  # real class name -> the fake that models it
+FAKE_CLASSES = {"Function": "FakeFunction", "Architecture": "FakeArchitecture"}  # real class name -> the fake that models it
 MODULE_FUNCTIONS = {
     "log.py": ["log_info", "log_warn", "log_error"],
     "interaction.py": ["get_save_filename_input", "show_message_box", "show_markdown_report"],
@@ -61,6 +61,7 @@ CLASS_METHODS = {
     ("function.py", "Function"): ["get_reg_value_at", "add_tag", "remove_user_address_tags_of_type", "add_user_code_ref",
                                   "remove_user_code_ref", "get_tags_at"],
     ("types.py", "Symbol"): ["__init__"],
+    ("architecture.py", "Architecture"): ["get_instruction_info"],
 }  # fmt: skip
 CLASS_ATTRIBUTES = {
     ("binaryview.py", "BinaryView"): ["start", "length", "arch", "file", "segments", "sections", "view_type", "image_base",
@@ -69,7 +70,9 @@ CLASS_ATTRIBUTES = {
     ("binaryview.py", "Segment"): ["start", "end", "executable"],
     ("binaryview.py", "Section"): ["start", "end", "length"],
     ("binaryview.py", "ReferenceSource"): ["function", "arch", "address"],
-    ("function.py", "Function"): ["start", "name", "address_ranges", "basic_blocks", "llil"],
+    ("function.py", "Function"): ["start", "name", "address_ranges", "basic_blocks", "llil", "arch"],
+    ("basicblock.py", "BasicBlock"): ["start", "end", "arch", "outgoing_edges"],
+    ("architecture.py", "InstructionInfo"): ["length"],
     ("filemetadata.py", "FileMetadata"): ["filename", "session_id"],
     ("types.py", "CoreSymbol"): ["name", "full_name", "short_name", "address", "type"],
     ("plugin.py", "BackgroundTask"): ["progress", "cancelled"],

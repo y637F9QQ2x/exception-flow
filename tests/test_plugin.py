@@ -143,6 +143,15 @@ def test_cancel_while_applying_rolls_back(commands, monkeypatch):
     assert bn.log.find("warn", "cancelled while annotating; the changes were rolled back")
 
 
+def test_limit_notes_are_logged_as_warnings(commands, monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_CODE_REFS", 1)
+    view = ef_views.pe_x64_fh4()
+    task = commands[RECOVER]["action"](view)
+    assert task.applied["code refs"] == 1
+    assert bn.log.find("warn", "Exception Flow: Only the first 1 code references were examined (limit).")
+    assert not bn.log.find("info", "Only the first 1 code references")
+
+
 def test_second_run_is_refused_while_one_is_running(commands, monkeypatch):
     view = ef_views.pe_x64_fh4()
     plugin._RUNNING.add(plugin._view_key(view))

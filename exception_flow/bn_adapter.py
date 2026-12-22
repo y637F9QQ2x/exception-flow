@@ -111,6 +111,8 @@ DYNAMIC_READ = 0x10000
 """Bytes of ``PT_DYNAMIC`` read to find ``DT_PLTGOT`` (the entries before ``DT_NULL`` are all that is needed)."""
 SCOPE_WINDOW = 16 + 12 * seh_x86.MAX_SCOPE_ENTRIES
 APPLY_PROGRESS_EVERY = 2000
+STATE_BLOCK_POLL = 256
+"""The x86 try-level analysis polls for a cancel once per this many basic blocks of a function."""
 _PARSE_KINDS = ("unwind", "arm64_xdata", "c_scope", "eh3", "eh4", "funcinfo", "funcinfo4", "fde", "lsda", "exidx")
 _ARM32 = ("armv7", "thumb2", "armv7eb", "thumb2eb", "arm", "armv6", "armv5")
 _SELECTOR = {"x86_64": "rdx", "x86": "edx", "aarch64": "x1"}
@@ -126,6 +128,13 @@ _SETTING_HINT = "Settings > Exception Flow > Maximum Image Size"
 
 class ImageTooLarge(ParseError):
     """The mapped image is larger than the configured limit."""
+
+
+_MORE_NOTES = re.compile(r"([0-9]+) further note\(s\) not shown\.")
+
+
+def _more_notes(count: int) -> str:
+    return f"{count} further note(s) not shown."
 
 
 class _Cancelled(Exception):
@@ -160,6 +169,10 @@ class Recovery:
     """Handler entries collected so far (see :func:`_handler_weight`)."""
     text: int = 0
     """Characters of names collected so far (see :func:`_text_weight`)."""
+    warnings: set[str] = field(default_factory=set)
+    """The notes that say a limit cut the work or data was dropped (in memory only; not stored)."""
+    notes_dropped: int = 0
+    """Notes that did not fit (see :meth:`note`)."""
 
     def bump(self, key: str, count: int = 1) -> None:
         self.stats[key] = self.stats.get(key, 0) + count
@@ -169,10 +182,35 @@ class Recovery:
         if len(self.errors) < MAX_ERRORS:
             self.errors.append(text)
 
-    def note(self, text: str, *, explains: bool = False) -> None:
+    def note(self, text: str, *, explains: bool = False, warn: bool = False) -> None:
+        """Keep ``text`` (once) in :attr:`notes`.
+
+        At most :data:`MAX_NOTES` notes are kept; ``warn`` notes (a limit cut
+        the work or data was dropped) have :data:`MAX_NOTES` more places of
+        their own, so a limit is not hidden behind ordinary notes.  Notes that
+        do not fit are counted in a last "N further note(s) not shown." line.
+        """
         self.explained = self.explained or explains
-        if text not in self.notes and len(self.notes) < MAX_NOTES:
-            self.notes.append(text)
+        if text in self.notes:
+            return
+        if warn:
+            self.warnings.add(text)
+        trailer = _more_notes(self.notes_dropped) if self.notes_dropped else None
+        kept = len(self.notes) - (1 if trailer is not None else 0)
+        if kept < (2 * MAX_NOTES if warn else MAX_NOTES):
+            if trailer is None:
+                self.notes.append(text)
+            else:
+                self.notes.insert(kept, text)
+            return
+        self.notes_dropped += 1
+        if trailer is not None:
+            self.notes.pop()
+        self.notes.append(_more_notes(self.notes_dropped))
+
+    def is_warning(self, text: str) -> bool:
+        """Whether note ``text`` says that a limit cut the work or that data was dropped (logged at warn level)."""
+        return text in self.warnings or _MORE_NOTES.fullmatch(text) is not None
 
     def add(self, regions: list[TryRegion]) -> None:
         """Collect ``regions``, in order, while there are at most :data:`MAX_COLLECTED_REGIONS` regions and
@@ -202,20 +240,20 @@ class Recovery:
         if not self.full:
             self.full = True
             if by_handlers:
-                self.note(f"Only the first {MAX_COLLECTED_HANDLERS} handlers were collected; the rest were dropped.")
+                self.note(f"Only the first {MAX_COLLECTED_HANDLERS} handlers were collected; the rest were dropped.", warn=True)
             elif by_text:
                 self.note(f"Only the first {MAX_COLLECTED_TEXT} characters of type and personality names were "
-                          "collected; the rest were dropped.")  # fmt: skip
+                          "collected; the rest were dropped.", warn=True)  # fmt: skip
             else:
-                self.note(f"Only the first {MAX_COLLECTED_REGIONS} regions were collected; the rest were dropped.")
+                self.note(f"Only the first {MAX_COLLECTED_REGIONS} regions were collected; the rest were dropped.", warn=True)
 
     def capped(self, what: str, cap: int, total: int | None = None) -> None:
         """Say that a limit of ``cap`` cut the work on ``what`` (``total`` of them, when known)."""
         if total is None:
-            self.note(f"Only the first {cap} {what} were examined (limit).")
+            self.note(f"Only the first {cap} {what} were examined (limit).", warn=True)
             self.bump(f"{what} limit reached")
         else:
-            self.note(f"Only the first {cap} {what} of {total} were examined (limit).")
+            self.note(f"Only the first {cap} {what} of {total} were examined (limit).", warn=True)
             self.bump(f"{what} skipped", total - cap)
 
     @property
@@ -1087,8 +1125,66 @@ def _safeseh_candidates(bv: Any, image: bytearray, base: int, result: Recovery) 
     return {base + rva for rva in handlers}
 
 
-def _instructions(block: Any) -> Iterator[tuple[int, int]]:
-    """``(address, length)`` of the instructions of a disassembly basic block."""
+def _decoded_lengths(block: Any, code: bytes, arch: Any) -> list[tuple[int, int]] | None:
+    """``(address, length)`` of a block's instructions from ``arch.get_instruction_info`` over ``code``.
+
+    ``code`` holds the block's bytes from its start.  The bytes are decoded as
+    the block's own iteration decodes them (at most ``max_instr_length`` bytes,
+    never past the block's end) but no disassembly text is rendered.  ``None``
+    when the architecture has no such method or any instruction cannot be
+    decoded (the caller then iterates the block).
+    """
+    info_of = getattr(arch, "get_instruction_info", None)
+    if not callable(info_of):
+        return None
+    try:
+        start, end = int(block.start), int(block.end)
+        limit = int(getattr(arch, "max_instr_length", 16) or 16)
+    except Exception:
+        return None
+    limit = limit if limit > 0 else 16
+    out: list[tuple[int, int]] = []
+    address = start
+    while address < end:
+        offset = address - start
+        data = bytes(code[offset : offset + min(limit, end - address)])
+        if not data:
+            return None
+        try:
+            info = info_of(data, address)
+        except Exception:
+            return None
+        length = getattr(info, "length", None) if info is not None else None
+        if not isinstance(length, int) or isinstance(length, bool) or length <= 0:
+            return None
+        out.append((address, length))
+        address += length
+    return out
+
+
+def _block_arch(bv: Any, function: Any, block: Any) -> Any:
+    for owner in (block, function, bv):
+        try:
+            arch = owner.arch
+        except Exception:
+            continue
+        if arch is not None:
+            return arch
+    return None
+
+
+def _instructions(block: Any, code: bytes | None = None, arch: Any = None) -> Iterator[tuple[int, int]]:
+    """``(address, length)`` of the instructions of a disassembly basic block.
+
+    With the block's bytes and its architecture the lengths come from
+    :func:`_decoded_lengths`; otherwise (or when that fails) from iterating the
+    block, which renders the disassembly text of every instruction.
+    """
+    if code is not None and arch is not None:
+        decoded = _decoded_lengths(block, code, arch)
+        if decoded is not None:
+            yield from decoded
+            return
     address = int(block.start)
     try:
         items = list(block)
@@ -1120,8 +1216,13 @@ def _register_constant(function: Any, addr: int, register: str) -> int | None:
     return number - (1 << 32) if number & 0x80000000 and number < (1 << 32) else number
 
 
-def _x86_state_runs(bv: Any, function: Any, initial: int) -> list[tuple[int, int, int]]:
-    """Runs of the EH state at ``[ebp-4]`` across ``function``'s basic blocks (empty when unknown)."""
+def _x86_state_runs(
+    bv: Any, function: Any, initial: int, cancelled: Callable[[], bool] | None = None
+) -> list[tuple[int, int, int]]:
+    """Runs of the EH state at ``[ebp-4]`` across ``function``'s basic blocks (empty when unknown).
+
+    ``cancelled`` is polled every :data:`STATE_BLOCK_POLL` blocks; a cancel returns ``[]``.
+    """
     try:
         blocks = list(function.basic_blocks)
     except Exception:
@@ -1130,11 +1231,13 @@ def _x86_state_runs(bv: Any, function: Any, initial: int) -> list[tuple[int, int
         return []
     abstract = []
     any_store = False
-    for block in blocks:
+    for index, block in enumerate(blocks):
+        if cancelled is not None and index % STATE_BLOCK_POLL == 0 and cancelled():
+            return []
         stores = []
         start = int(block.start)
         code = _read(bv, start, int(block.end) - start)
-        for addr, length in _instructions(block):
+        for addr, length in _instructions(block, code, _block_arch(bv, function, block)):
             decoded = flow.decode_state_store(code[addr - start : addr - start + length])
             if decoded is None:
                 continue
@@ -1274,75 +1377,83 @@ def _collect_pe_x86(bv: Any, options: Options, result: Recovery, progress: Progr
     is_code = lambda address: _is_code(bv, address)  # noqa: E731
     namer = _msvc_type_namer(bv)
     runs_cache: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
+    cancelled = lambda: progress.cancelled  # noqa: E731
 
     def runs_of(function: Any, initial: int) -> list[tuple[int, int, int]]:
         key = (int(function.start), initial)
         if key not in runs_cache:
-            runs_cache[key] = _x86_state_runs(bv, function, initial) if options.analyse_code else []
+            runs = _x86_state_runs(bv, function, initial, cancelled) if options.analyse_code else []
+            if progress.cancelled:  # the runs of a cancelled analysis may be partial: never use them
+                raise _Cancelled
+            runs_cache[key] = runs
             if runs_cache[key]:
                 result.bump("x86 functions with state ranges")
         return runs_cache[key]
 
     unmatched: list[int] = []
-    for count, site in enumerate(sites[: options.max_entries]):
-        if count % 512 == 0:
-            progress.update(f"Exception Flow: x86 tables {count}/{len(sites)}")
-            if progress.cancelled:
-                result.cancelled = True
-                return
-        if result.full:
-            break
-        if (site.kind, site.table) in seen:
-            continue
-        seen.add((site.kind, site.table))
-        try:
-            if site.kind == "cxx3":
-                info = cxx_eh.parse_funcinfo(image, site.table - base, x64=False, base=base)
-                owner_site = owners.get(site.site)
-                function = _containing_function(bv, owner_site) if owner_site is not None else None
+    try:  # a cancel inside the state analysis of one function stops the whole loop
+        for count, site in enumerate(sites[: options.max_entries]):
+            if count % 512 == 0:
+                progress.update(f"Exception Flow: x86 tables {count}/{len(sites)}")
+                if progress.cancelled:
+                    result.cancelled = True
+                    return
+            if result.full:
+                break
+            if (site.kind, site.table) in seen:
+                continue
+            seen.add((site.kind, site.table))
+            try:
+                if site.kind == "cxx3":
+                    info = cxx_eh.parse_funcinfo(image, site.table - base, x64=False, base=base)
+                    owner_site = owners.get(site.site)
+                    function = _containing_function(bv, owner_site) if owner_site is not None else None
+                    if function is None:
+                        result.error(f"FuncInfo {site.table:#x}: no function registers the handler stub at {site.site:#x}")
+                        continue
+                    bounds = _function_range(function)
+                    runs = runs_of(function, -1)
+                    result.add(recover.regions_from_funcinfo(
+                        info, image_base=0, function_addr=int(function.start), function_range=bounds, state_runs=runs,
+                        type_namer=namer,
+                    ))  # fmt: skip
+                    if options.include_cleanups:
+                        result.add(recover.regions_from_unwind_map(
+                            info, image_base=0, function_addr=int(function.start), function_range=bounds, state_runs=runs
+                        ))  # fmt: skip
+                    continue
+                kind = site.kind
+                if kind == "seh":
+                    guessed = seh_x86.guess_scope_table_kind(image, site.table - base, is_code=is_code)
+                    if guessed is None:  # the pattern matched, but what it pushes is no scope table
+                        result.bump("x86 registrations without a scope table")
+                        unmatched.append(site.site)
+                        continue
+                    kind = guessed
+                if kind == "eh4":
+                    entries = seh_x86.parse_eh4_scopetable(image, site.table - base, is_code=is_code).entries
+                else:
+                    entries = seh_x86.parse_scopetable3(image, site.table - base, is_code=is_code)
+                source = "x86-eh4" if kind == "eh4" else "x86-eh3"
+                if not entries:
+                    result.error(f"scope table {site.table:#x}: no plausible entries")
+                    continue
+                function = _containing_function(bv, site.site)
                 if function is None:
-                    result.error(f"FuncInfo {site.table:#x}: no function registers the handler stub at {site.site:#x}")
+                    result.bump("unattributed scope tables")
+                    result.add(recover.regions_from_scope_entries(entries, site.site, site.site, source, unattributed=True))
                     continue
                 bounds = _function_range(function)
-                runs = runs_of(function, -1)
-                result.add(recover.regions_from_funcinfo(
-                    info, image_base=0, function_addr=int(function.start), function_range=bounds, state_runs=runs,
-                    type_namer=namer,
+                runs = runs_of(function, -2 if kind == "eh4" else -1)
+                entries = _trim_to_levels(entries, runs, image, site.table - base, kind, is_code)
+                result.add(recover.regions_from_scope_entries(
+                    entries, bounds[0], bounds[1], source, runs=runs, function_addr=int(function.start)
                 ))  # fmt: skip
-                if options.include_cleanups:
-                    result.add(recover.regions_from_unwind_map(
-                        info, image_base=0, function_addr=int(function.start), function_range=bounds, state_runs=runs
-                    ))  # fmt: skip
-                continue
-            kind = site.kind
-            if kind == "seh":
-                guessed = seh_x86.guess_scope_table_kind(image, site.table - base, is_code=is_code)
-                if guessed is None:  # the pattern matched, but what it pushes is no scope table
-                    result.bump("x86 registrations without a scope table")
-                    unmatched.append(site.site)
-                    continue
-                kind = guessed
-            if kind == "eh4":
-                entries = seh_x86.parse_eh4_scopetable(image, site.table - base, is_code=is_code).entries
-            else:
-                entries = seh_x86.parse_scopetable3(image, site.table - base, is_code=is_code)
-            source = "x86-eh4" if kind == "eh4" else "x86-eh3"
-            if not entries:
-                result.error(f"scope table {site.table:#x}: no plausible entries")
-                continue
-            function = _containing_function(bv, site.site)
-            if function is None:
-                result.bump("unattributed scope tables")
-                result.add(recover.regions_from_scope_entries(entries, site.site, site.site, source, unattributed=True))
-                continue
-            bounds = _function_range(function)
-            runs = runs_of(function, -2 if kind == "eh4" else -1)
-            entries = _trim_to_levels(entries, runs, image, site.table - base, kind, is_code)
-            result.add(recover.regions_from_scope_entries(
-                entries, bounds[0], bounds[1], source, runs=runs, function_addr=int(function.start)
-            ))  # fmt: skip
-        except ParseError as exc:
-            result.error(f"{site.kind} table {site.table:#x} (used at {site.site:#x}): {_where(exc, base)}")
+            except ParseError as exc:
+                result.error(f"{site.kind} table {site.table:#x} (used at {site.site:#x}): {_where(exc, base)}")
+    except _Cancelled:
+        result.cancelled = True
+        return
     if unmatched:
         listed = ", ".join(f"{addr:#x}" for addr in unmatched[:MAX_UNRECOGNISED_LISTED])
         result.note(
@@ -2351,16 +2462,31 @@ def _remove_code_ref(bv: Any, function_addr: int, from_addr: int, to_addr: int) 
     return present
 
 
-def _strip_previous(bv: Any, record: dict[str, Any], previous_regions: list[TryRegion], keep: set[int]) -> int:
-    """Remove the comments, tags and code references of the previous run (not its functions)."""
+def _strip_previous(
+    bv: Any,
+    record: dict[str, Any],
+    previous_regions: list[TryRegion],
+    keep: set[int],
+    tick: Callable[[str], None] | None = None,
+) -> int:
+    """Remove the comments, tags and code references of the previous run (not its functions).
+
+    ``tick`` is called for every item, so a cancel can stop the removal (the caller rolls it back).
+    """
     stripped = 0
     addresses = set(_int_list(record, "comments")) | _comment_addresses(previous_regions)
     for addr in sorted(addresses - keep):
+        if tick is not None:
+            tick("previous comments")
         if _set_comment(bv, addr, []):
             stripped += 1
     for addr, tag_type in _tag_list(record):
+        if tick is not None:
+            tick("previous tags")
         _remove_tags(bv, addr, tag_type)
     for function_addr, from_addr, to_addr in _ref_list(record):
+        if tick is not None:
+            tick("previous code references")
         _remove_code_ref(bv, function_addr, from_addr, to_addr)
     return stripped
 
@@ -2417,12 +2543,16 @@ def load_recovery(bv: Any) -> Recovery | None:
             result.errors = [str(e) for e in errors[:MAX_ERRORS]]
         notes = summary.get("notes")
         if isinstance(notes, list):
-            result.notes = [str(n) for n in notes[:MAX_NOTES]]
+            result.notes = [str(n) for n in notes[: 2 * MAX_NOTES + 1]]  # with the warn notes and the "not shown" line
+            more = _MORE_NOTES.fullmatch(result.notes[-1]) if result.notes else None
+            if more is not None:
+                result.notes_dropped = int(more.group(1))
         if summary.get("truncated") is True:
             found, stored = summary.get("found"), summary.get("stored", len(regions))
             result.note(
                 f"Only the first {stored} of {found if isinstance(found, int) else 'more'} regions were stored "
-                "(the view's metadata is capped)."
+                "(the view's metadata is capped).",
+                warn=True,
             )
     return result
 
@@ -2468,7 +2598,7 @@ def apply_recovery(
     try:
         with _undo_group(bv):
             applied["stale comments removed"] = _strip_previous(
-                bv, record, previous.regions if previous is not None else [], {addr for addr, _ in lines}
+                bv, record, previous.regions if previous is not None else [], {addr for addr, _ in lines}, tick
             )
             for addr, text in lines:
                 tick("comments")
@@ -2512,7 +2642,8 @@ def apply_recovery(
                     applied["code refs"] += 1
                     new_record["code_refs"].append([function_addr, from_addr, to_addr])
             if skipped:
-                result.note(f"{skipped} comment address(es) were skipped (at most {MAX_COMMENT_ADDRESSES} are annotated).")
+                result.note(f"{skipped} comment address(es) were skipped (at most {MAX_COMMENT_ADDRESSES} are annotated).",
+                            warn=True)  # fmt: skip
             result.stats.update({f"applied {key}": value for key, value in applied.items()})
             store_recovery(bv, result)
             new_record["functions"] = sorted(set(new_record["functions"]))
