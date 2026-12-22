@@ -75,14 +75,21 @@ def _plain(address: int) -> str:
 
 def _linked(render: Callable[[Callable[[int], str]], str], links: bool) -> str:
     """Escape the text ``render`` produces, then put links (or plain hex) where its addresses were."""
-    addresses: list[int] = []
+    marker = "\x00"
+    while True:
+        addresses: list[int] = []
 
-    def token(address: int) -> str:
-        addresses.append(address)
-        return f"\x00{len(addresses) - 1}\x00"
+        def token(address: int, marker: str = marker, addresses: list[int] = addresses) -> str:
+            addresses.append(address)
+            return f"{marker}{len(addresses) - 1}{marker}"
 
-    text = _escape(render(token))
-    return re.sub("\x00(\\d+)\x00", lambda m: (address_link if links else _plain)(addresses[int(m.group(1))]), text)
+        text = _escape(render(token))
+        if len(marker) > 1 or text.count("\x00") == 2 * len(addresses):
+            break
+        # The rendered names hold NUL characters of their own: use a marker longer than any run of them.
+        marker = "\x00" * (max(len(run) for run in re.findall("\x00+", text)) + 1)
+    linked = re.sub(f"{marker}(\\d+){marker}", lambda m: (address_link if links else _plain)(addresses[int(m.group(1))]), text)
+    return linked.replace("\x00", "")  # NUL characters from the names themselves
 
 
 def _label(source: str) -> str:
@@ -201,7 +208,8 @@ def render_markdown(
         lines += ["", "## Columns", ""] + [f"- {text}" for text in _COLUMNS]
     total = problem_count if problem_count is not None else len(errors)
     if errors or total:
-        heading = f"## Problems ({total})" if total <= len(errors) else f"## Problems ({total}, showing the first {len(errors)})"
+        shown = min(len(errors), max_rows)
+        heading = f"## Problems ({total})" if total <= shown else f"## Problems ({total}, showing the first {shown})"
         lines += ["", heading, ""]
         lines += [f"- {_escape(error)}" for error in errors[:max_rows]]
         if len(errors) > max_rows:
@@ -247,8 +255,11 @@ def render_text(
         lines.append(f"... {len(regions) - shown} more region(s)")
     total = problem_count if problem_count is not None else len(errors)
     if errors or total:
-        lines.append(f"{total} problem(s)" + (f", showing the first {len(errors)}:" if total > len(errors) else ":"))
+        shown = min(len(errors), max_rows)
+        lines.append(f"{total} problem(s)" + (f", showing the first {shown}:" if total > shown else ":"))
         lines += [f"  {error}" for error in errors[:max_rows]]
+        if len(errors) > max_rows:
+            lines.append(f"  ... {len(errors) - max_rows} more")
     return "\n".join(lines) + "\n"
 
 

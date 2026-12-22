@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import random
 import struct
 import time
@@ -649,7 +650,8 @@ def test_funcinfo_regions_reject_tables_that_cover_too_much():
     deep = FuncInfo(4, 0, 0x40000, unwind, [], [IPStateEntry(0x1000, 0x3FFFE), IPStateEntry(0x1010, 0x3FFFF)])
     with pytest.raises(ParseError, match="unwind chains hold more than"):
         regions_from_unwind_map(deep, chunk_end=lambda ip: 0x1020)
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("EXCEPTION_FLOW_PERF"):  # timing is opt-in; the functional bounds always run
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
     small = [IPStateEntry(0x1000 + 2 * index, -1 if index % 2 else 0) for index in range(64)]
     assert len(regions_from_funcinfo(FuncInfo(4, 0, 1, [], blocks[:4], small), chunk_end=lambda ip: 0x1080)) == 4 * 32
 
@@ -807,7 +809,8 @@ def test_funcinfo_handler_entries_are_capped():
     started = time.process_time()
     with pytest.raises(ParseError, match="FuncInfo try blocks hold more than 262144 handler entries in total"):
         regions_from_funcinfo(_wide_funcinfo(65), chunk_end=lambda ip: 0x1000 + 4 * 65)  # 65 runs x 4096 handlers
-    assert time.process_time() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("EXCEPTION_FLOW_PERF"):  # timing is opt-in; the functional bounds always run
+        assert time.process_time() - started < 30  # an algorithmic bound, not a benchmark
     regions = regions_from_funcinfo(_wide_funcinfo(64), chunk_end=lambda ip: 0x1000 + 4 * 64)  # exactly the limit
     assert len(regions) == 64 and sum(len(region.handlers) for region in regions) == recover.MAX_FUNCINFO_HANDLER_REFS
     blocks = [TryBlockMap(0, 0, 0, [HandlerType(0, None, 0, 0x5000)])] * 4  # one handler per block: as before

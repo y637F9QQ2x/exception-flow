@@ -59,7 +59,7 @@ def test_metadata_version_and_api(manifest):
 
 def test_version(manifest):
     assert VERSION_RE.fullmatch(manifest["version"])
-    assert manifest["version"] == "1.1.3" == __version__
+    assert manifest["version"] == "1.1.4" == __version__
 
 
 def test_types(manifest):
@@ -180,6 +180,7 @@ def test_repository_tooling_files():
     ci = _read(os.path.join(".github", "workflows", "ci.yml"))
     for needle in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"'):
         assert needle in ci, needle
+    assert "macos" not in ci  # macOS runners are scarce; a cancelled macOS job fails the whole run
     assert "Vector35/plugin_actions@v1" in _read(os.path.join(".github", "workflows", "release.yml"))
     assert "fail_under = 90" in _read("pyproject.toml")
 

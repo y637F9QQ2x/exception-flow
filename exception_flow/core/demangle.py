@@ -418,8 +418,7 @@ class _ItaniumParser:
                 prefix = "std"
                 continue
             if head == "S" and self.peek(2) in _ITANIUM_STD:
-                prefix = _ITANIUM_STD[self.take(2)]
-                self.remember(prefix)
+                prefix = _ITANIUM_STD[self.take(2)]  # an abbreviation is never a substitution candidate
                 continue
             if head == "S":
                 prefix = self.substitution()
@@ -468,9 +467,8 @@ class _ItaniumParser:
                 result = self.bounded(result + self.template_args())
                 self.remember(result)
         elif head == "S" and self.peek(2) in _ITANIUM_STD:
-            result = _ITANIUM_STD[self.take(2)]
+            result = _ITANIUM_STD[self.take(2)]  # an abbreviation is never a substitution candidate
             if self.peek() == "I":
-                self.remember(result)
                 result = self.bounded(result + self.template_args())
                 self.remember(result)
         elif head == "S":

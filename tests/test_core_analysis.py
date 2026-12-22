@@ -118,6 +118,10 @@ def test_itanium_substitution_indices():
     assert itanium_type_name("N1a1bEIS_E") is None  # template arguments need a template name
     assert itanium_type_name("N1a1bIiEES0_") is None  # trailing data is rejected
     assert itanium_type_name("3FooI1aS0_E") == "Foo<a, a>"
+    # A standard abbreviation (Sa, Sb, ...) is never a candidate itself, only its instantiation.
+    assert itanium_type_name("St4pairISaIcES0_E") == "std::pair<std::allocator<char>, std::allocator<char> >"
+    assert itanium_type_name("St4pairISaIcES1_E") is None  # only std::pair and std::allocator<char> exist
+    assert itanium_type_name("3FooINSa6rebindIcEES0_E") == "Foo<std::allocator::rebind<char>, std::allocator::rebind>"
 
 
 def test_demanglers_bound_their_output():

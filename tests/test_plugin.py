@@ -222,6 +222,24 @@ def test_remove_annotations_without_ui_keeps_functions(commands):
     assert removed["comments"] == 9 and removed["functions"] == 0 and bn.message_boxes == []
 
 
+def test_remove_annotations_can_be_cancelled_while_it_runs(commands, monkeypatch):
+    view = ef_views.pe_x64_fh4()
+    commands[RECOVER]["action"](view)
+    comments, stored = dict(view.comments), copy.deepcopy(view.metadata_store)
+    monkeypatch.setattr(adapter, "APPLY_PROGRESS_EVERY", 1)
+    bn.set_ui_enabled(False)
+    bn.BackgroundTaskThread.cancel_after_updates = 1  # the first progress update cancels
+    try:
+        assert commands[REMOVE]["action"](view) == {"cancelled": 1}
+    finally:
+        bn.BackgroundTaskThread.cancel_after_updates = None
+    task = bn.BackgroundTaskThread.started[-1]
+    assert type(task).__name__ == "_RemoveTask" and task.progress_history[1:] == ["Exception Flow: removing comments..."]
+    assert bn.log.find("warn", "removal cancelled; the changes were rolled back")
+    assert view.comments == comments and view.metadata_store == stored and plugin._RUNNING == set()
+    assert commands[REMOVE]["action"](view)["comments"] == 9  # a later removal runs to the end
+
+
 def test_export_regions(commands, tmp_path):
     view = ef_views.pe_x64_fh4()
     commands[RECOVER]["action"](view)

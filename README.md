@@ -303,6 +303,12 @@ use with the Python sources of a local Binary Ninja installation; it is skipped
 when none is found (set `BN_PYTHON_API` to the directory that contains
 `binaryninja/` to choose one).
 
+Opt-in environment variables:
+
+| Variable | Effect |
+|---|---|
+| `EXCEPTION_FLOW_PERF=1` | also checks the elapsed time of the work-limit tests against a 30 second budget (off by default: shared CI runners are slower; the limits themselves are always checked) |
+
 ## License
 
 Exception Flow bundles no third-party code or data. Its tests use only inputs

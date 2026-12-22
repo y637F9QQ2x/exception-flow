@@ -637,6 +637,44 @@ def test_remove_annotations_tolerates_failures():
     assert removed["functions"] == 0 and removed["names"] == 0 and removed["comments"] == 9
 
 
+def test_remove_annotations_counts_only_what_was_there():
+    view = ef_views.pe_x64_fh4()
+    applied = adapter.apply_recovery(view, adapter.collect(view))
+    record = json.loads(view.query_metadata(adapter.METADATA_APPLIED))
+    tags, refs = len(record["tags"]), len(record["code_refs"])
+    assert tags >= 2 and refs >= 2 and applied["tags"] == tags and applied["code refs"] == refs
+    addr, tag_type = record["tags"][0]  # the user deleted one tag and one code reference by hand
+    for function in view.get_functions_containing(addr):
+        function.remove_user_address_tags_of_type(addr, tag_type)
+    view.remove_user_data_tags_of_type(addr, tag_type)
+    function_addr, from_addr, to_addr = record["code_refs"][0]
+    view.get_function_at(function_addr).remove_user_code_ref(from_addr, to_addr)
+    removed = adapter.remove_annotations(view)
+    assert removed["tags"] == tags - 1 and removed["code refs"] == refs - 1
+    assert all(not f.address_tags and not f.user_code_refs for f in view.functions) and view.data_tags == []
+    view.store_metadata(adapter.METADATA_APPLIED, json.dumps(record))  # a stale record: nothing is there any more
+    again = adapter.remove_annotations(view)
+    assert again["tags"] == 0 and again["code refs"] == 0
+
+
+def test_remove_annotations_reports_progress_and_can_be_cancelled(monkeypatch):
+    view = ef_views.pe_x64_fh4()
+    adapter.apply_recovery(view, adapter.collect(view))
+    comments, stored = dict(view.comments), dict(view.metadata_store)
+    monkeypatch.setattr(adapter, "APPLY_PROGRESS_EVERY", 1)
+    texts: list[str] = []
+    cancelling = adapter.Progress(texts.append, lambda: len(texts) >= 3)
+    assert adapter.remove_annotations(view, delete_functions=True, progress=cancelling) == {"cancelled": 1}
+    assert texts == ["Exception Flow: removing comments..."] * 3
+    assert view.comments == comments and view.metadata_store == stored  # the undo group rolled everything back
+    texts.clear()
+    removed = adapter.remove_annotations(view, delete_functions=True, progress=adapter.Progress(texts.append))
+    assert removed["comments"] == 9 and removed["functions"] == 4 and view.comments == {}
+    phases = [text for index, text in enumerate(texts) if text not in texts[:index]]
+    assert phases == [f"Exception Flow: removing {label}..." for label in ("comments", "tags", "code references", "names",
+                                                                            "functions")]  # fmt: skip
+
+
 def test_tags_on_data_and_failures():
     view = ef_views.pe_x64_fh4()
     region = TryRegion(B + 0x1000, B + 0x1010, [Handler(B + 0x19000, "finally")], "x64-seh", B + 0x1000, 0)

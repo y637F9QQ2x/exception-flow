@@ -508,6 +508,14 @@ class TagType:
         self.icon = icon
 
 
+class Tag:
+    """Mirror of ``binaryninja.binaryview.Tag``: ``type`` (a TagType) and ``data``."""
+
+    def __init__(self, tag_type: TagType, data: str) -> None:
+        self.type = tag_type
+        self.data = data
+
+
 # ------------------------------------------------------------------- symbols
 
 
@@ -629,6 +637,9 @@ class FakeFunction:
 
     def remove_user_address_tags_of_type(self, addr: int, tag_type: str, arch: Any = None) -> None:
         self.address_tags = [tag for tag in self.address_tags if not (tag[0] == addr and tag[1] == tag_type)]
+
+    def get_tags_at(self, addr: int, arch: Any = None, auto: bool | None = None) -> list[Tag]:
+        return [Tag(self.view.tag_types.get(name) or TagType(name, ""), data) for at, name, data in self.address_tags if at == addr]
 
     def add_user_code_ref(self, from_addr: int, to_addr: int, arch: Any = None) -> None:
         self.user_code_refs.append((from_addr, to_addr))
@@ -848,6 +859,12 @@ class FakeBinaryView:
         """Test helper: an instruction at ``from_addr`` references ``to_addr``."""
         self._code_refs.setdefault(to_addr, []).append(from_addr)
 
+    def get_code_refs_from(self, addr: int, func: FakeFunction | None = None, arch: Any = None, length: int | None = None) -> list[int]:
+        """User references of ``func`` (or of every function containing ``addr``) and the test helper's references."""
+        functions = [func] if func is not None else self.get_functions_containing(addr)
+        targets = [to for function in functions for source, to in function.user_code_refs if source == addr]
+        return targets + [to for to, sources in self._code_refs.items() if addr in sources]
+
     def get_code_refs(self, addr: int, length: int | None = None, max_items: int | None = None) -> Iterator[FakeReferenceSource]:
         for source in self._code_refs.get(addr, []):
             functions = self.get_functions_containing(source)
@@ -878,6 +895,9 @@ class FakeBinaryView:
 
     def remove_user_data_tags_of_type(self, addr: int, tag_type: str) -> None:
         self.data_tags = [tag for tag in self.data_tags if not (tag[0] == addr and tag[1] == tag_type)]
+
+    def get_tags_at(self, addr: int, auto: bool | None = None) -> list[Tag]:
+        return [Tag(self.tag_types.get(name) or TagType(name, ""), data) for at, name, data in self.data_tags if at == addr]
 
     def relocations_at(self, addr: int) -> list[Any]:
         return list(self.relocations.get(addr, []))

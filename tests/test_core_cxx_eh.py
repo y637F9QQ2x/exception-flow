@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 import struct
 
 import pytest
@@ -227,7 +228,8 @@ def test_fh3_catch_limit_stops_the_aliased_trigger(monkeypatch):
     started = time.process_time()
     with pytest.raises(ParseError, match="more records than the limit"):
         parse_funcinfo(image, 0, x64=True)
-    assert time.process_time() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("EXCEPTION_FLOW_PERF"):  # timing is opt-in; the functional bounds always run
+        assert time.process_time() - started < 30  # an algorithmic bound, not a benchmark
     assert decoded == [1]  # the shared TypeDescriptor is decoded once
     with pytest.raises(ParseError, match="more records than the limit"):
         parse_funcinfo(aliased_fh3(2, 0x1000, x64=True)[0], 0, x64=True, max_catches=0x1FFF)

@@ -897,7 +897,12 @@ def parse_lsda(data: BytesLike, offset: int, encoding_ctx: EncodingContext, *, t
             continue
         length = chain_lengths.get(call_site.action_idx)
         if length is None:
-            length = chain_lengths[call_site.action_idx] = len(_action_chain(records, call_site.action_idx))
+            chain = _action_chain(records, call_site.action_idx)
+            # The walk above counts only new records: a chain that runs on into one decoded earlier is longer.
+            following = chain[-1].next if chain and len(chain) >= MAX_ACTION_CHAIN else None
+            if following in records and following not in {r.offset for r in chain}:
+                raise ParseError(f"action chain longer than {MAX_ACTION_CHAIN}", action_table_offset + call_site.action_idx - 1)
+            length = chain_lengths[call_site.action_idx] = len(chain)
         work += length
         if work > MAX_LSDA_ACTION_WORK:
             raise ParseError(f"call sites reference more than {MAX_LSDA_ACTION_WORK} action records in total", offset)

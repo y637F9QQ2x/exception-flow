@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import struct
 import time
 
@@ -540,6 +541,25 @@ def test_lsda_action_cycles_stop_and_caps(monkeypatch):
         parse_lsda(_lsda_with(b"\x00\x00"), 0, EncodingContext())
 
 
+def _two_entry_lsda(actions: bytes, first: int, second: int) -> bytes:
+    """Two call sites starting the action chains at records ``first`` and ``second`` (1-based indices)."""
+    table = b"\x00\x01\x01" + encode_uleb128(first) + b"\x00\x01\x01" + encode_uleb128(second)
+    return b"\xff\xff\x01" + encode_uleb128(len(table)) + table + actions
+
+
+def test_lsda_chain_running_into_a_decoded_chain_is_not_cut_silently(monkeypatch):
+    monkeypatch.setattr(ehf, "MAX_ACTION_CHAIN", 2)
+    actions = b"\x00\x01" + b"\x00\x01" + b"\x00\x00"  # records 0 -> 2 -> 4
+    # The first call site decodes 2 -> 4 (two records); the second adds 0 and runs on into them: three records.
+    with pytest.raises(ParseError, match="action chain longer than 2"):
+        parse_lsda(_two_entry_lsda(actions, 3, 1), 0, EncodingContext())
+    fits = parse_lsda(_two_entry_lsda(actions, 3, 3), 0, EncodingContext())  # both chains hold exactly the limit
+    assert [len(fits.actions_for(site)) for site in fits.call_sites] == [2, 2]
+    looped = b"\x00\x01" + b"\x00\x7d"  # records 0 -> 2 -> 0: a cycle of exactly the limit is complete
+    cycle = parse_lsda(_two_entry_lsda(looped, 1, 3), 0, EncodingContext())
+    assert [[r.offset for r in cycle.actions_for(site)] for site in cycle.call_sites] == [[0, 2], [2, 0]]
+
+
 def test_lsda_type_index_and_spec_caps(monkeypatch):
     monkeypatch.setattr(ehf, "MAX_TYPE_INDEX", 1)
     with pytest.raises(ParseError, match="exceeds the limit"):
@@ -638,7 +658,8 @@ def test_lsda_call_sites_sharing_a_long_chain_are_refused_quickly(monkeypatch):
     started = time.process_time()  # CPU time: other processes cannot stretch it, unlike a wall-clock bound
     with pytest.raises(ParseError, match=r"call sites reference more than 1048576 action records in total"):
         parse_lsda(_shared_chain_lsda(0x40000, 0x400), 0, EncodingContext())
-    assert time.process_time() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("EXCEPTION_FLOW_PERF"):  # timing is opt-in; the functional bounds always run
+        assert time.process_time() - started < 30  # an algorithmic bound, not a benchmark
     assert walked == [0x400]  # the shared chain is walked once, however many call sites start it
     fits = parse_lsda(_shared_chain_lsda(0x100, 0x400), 0, EncodingContext())  # 0x40000 references: within the limit
     assert len(fits.call_sites) == 0x100 and len(fits.actions_for(fits.call_sites[-1])) == 0x400
@@ -659,7 +680,8 @@ def test_lsda_specifications_are_capped_in_total():
     started = time.monotonic()
     with pytest.raises(ParseError, match="exception specifications hold more than 65536 entries in total"):
         parse_lsda(data, 0, EncodingContext())
-    assert time.monotonic() - started < 30
+    if os.environ.get("EXCEPTION_FLOW_PERF"):  # timing is opt-in; the functional bounds always run
+        assert time.monotonic() - started < 30
 
 
 def test_large_legitimate_lsda_is_decoded():
@@ -673,7 +695,8 @@ def test_large_legitimate_lsda_is_decoded():
     started = time.monotonic()
     lsda = parse_lsda(data, 0, EncodingContext(func_base=0x1000))
     regions = regions_from_lsda(lsda, function_addr=0x1000)
-    assert time.monotonic() - started < 30
+    if os.environ.get("EXCEPTION_FLOW_PERF"):  # timing is opt-in; the functional bounds always run
+        assert time.monotonic() - started < 30
     assert len(regions) == sites and lsda.type_table == [0x6000, 0]
     assert [h.kind for h in regions[-1].handlers] == ["catch", "catch_all"]
 

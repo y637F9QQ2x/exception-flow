@@ -199,7 +199,7 @@ def test_render_markdown():
     assert text.endswith("\n")
     limited = render_markdown(_regions(), max_rows=1, errors=["x", "y"], problem_count=250)
     assert "*2 more region(s) not shown; use Exception Flow > Export Regions to save all of them.*" in limited
-    assert "## Problems (250, showing the first 2)" in limited and "- ... 1 more" in limited
+    assert "## Problems (250, showing the first 1)" in limited and "- ... 1 more" in limited  # max_rows entries are shown
     assert render_markdown([]) == "# Exception Flow\n\nFound **0** protected region(s) in **0** function(s).\n"
     plain = render_markdown(_regions(), links=False, columns=False)
     assert LINK not in plain and "## Columns" not in plain and "| 0x1010-0x1020 |" in plain
@@ -212,6 +212,33 @@ def test_render_markdown():
     approx_text = render_markdown(approx)
     assert "| x86 SEH (\\_except\\_handler4) | 2 | 1 | 1 |" in approx_text
     assert "(whole function; exact range unknown)" in approx_text and f"table used at [0x30]({LINK}0x30)" in approx_text
+
+
+def test_problem_lists_cut_to_max_rows_say_so():
+    errors = [f"e{index}" for index in range(5)]
+    text = render_text([], errors=errors, max_rows=2).splitlines()
+    assert text[-4:] == ["5 problem(s), showing the first 2:", "  e0", "  e1", "  ... 3 more"]
+    assert render_text([], errors=errors, max_rows=2, problem_count=9).splitlines()[-4] == "9 problem(s), showing the first 2:"
+    assert render_text([], errors=errors[:2], max_rows=2).splitlines()[-3:] == ["2 problem(s):", "  e0", "  e1"]
+    markdown = render_markdown([], errors=errors, max_rows=2, problem_count=9)
+    assert "## Problems (9, showing the first 2)" in markdown and "- e1\n- ... 3 more\n" in markdown
+    assert "## Problems (5, showing the first 2)" in render_markdown([], errors=errors, max_rows=2)
+    assert "## Problems (5)\n" in render_markdown([], errors=errors)
+
+
+def test_names_holding_nul_characters_cannot_forge_addresses():
+    for name in ("\x0099\x00", "\x000\x00", "\x00\x00\x001\x00\x00\x00", "\x00", "a\x00" + "9" * 4000 + "\x00b"):
+        region = TryRegion(0x1010, 0x1020, [Handler(0x4000, "catch", name), Handler(0x4010, "catch", "x" + name)],
+                           "dwarf-lsda", 0x1000, 0, personality=name)  # fmt: skip
+        for links in (True, False):
+            text = render_markdown([region], links=links)
+            shown = [f"[{a:#x}]({LINK}{a:#x})" if links else f"{a:#x}" for a in (0x1010, 0x1020, 0x4000, 0x4010)]
+            row = next(line for line in text.splitlines() if line.startswith("| " + shown[0]))
+            assert "\x00" not in row.partition("<br>*")[0]  # the linked range and handler cells
+            assert row.count(shown[2]) == 1 and row.count(shown[3]) == 1 and row.startswith(f"| {shown[0]}-{shown[1]} |")
+            assert row.count(LINK) == (4 if links else 0)
+    clean = render_markdown([TryRegion(0x1010, 0x1020, [Handler(0x4000, "catch", "int")], "dwarf-lsda", 0x1000, 0)])
+    assert f"catch (int) -> [0x4000]({LINK}0x4000)" in clean
 
 
 def test_render_text():

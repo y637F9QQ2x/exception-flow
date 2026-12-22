@@ -2244,12 +2244,24 @@ def _add_tag(bv: Any, addr: int, tag_type: str, text: str) -> bool:
     return True
 
 
-def _remove_tags(bv: Any, addr: int, tag_type: str) -> None:
+def _has_tag(tags: Callable[[], Any], tag_type: str) -> bool:
+    try:
+        return any(str(tag.type.name) == tag_type for tag in tags())
+    except Exception:
+        return False
+
+
+def _remove_tags(bv: Any, addr: int, tag_type: str) -> bool:
+    """Remove this plugin's ``tag_type`` tags at ``addr``; whether there were any."""
+    present = False
     for function in _functions_containing(bv, addr):
+        present = _has_tag(lambda: function.get_tags_at(addr, auto=False), tag_type) or present
         with contextlib.suppress(Exception):
             function.remove_user_address_tags_of_type(addr, tag_type)
+    present = _has_tag(lambda: bv.get_tags_at(addr, auto=False), tag_type) or present
     with contextlib.suppress(Exception):
         bv.remove_user_data_tags_of_type(addr, tag_type)
+    return present
 
 
 def _tag_plan(regions: list[TryRegion]) -> dict[tuple[int, str], str]:
@@ -2323,13 +2335,20 @@ def _ref_list(record: dict[str, Any]) -> list[tuple[int, int, int]]:
     return out
 
 
-def _remove_code_ref(bv: Any, function_addr: int, from_addr: int, to_addr: int) -> None:
+def _remove_code_ref(bv: Any, function_addr: int, from_addr: int, to_addr: int) -> bool:
+    """Remove the code reference this plugin added; whether it was still there."""
     try:
         function = bv.get_function_at(function_addr)
-        if function is not None:
-            function.remove_user_code_ref(from_addr, to_addr)
+        if function is None:
+            return False
+        try:
+            present = to_addr in bv.get_code_refs_from(from_addr, function)
+        except Exception:
+            present = False
+        function.remove_user_code_ref(from_addr, to_addr)
     except Exception:
-        pass
+        return False
+    return present
 
 
 def _strip_previous(bv: Any, record: dict[str, Any], previous_regions: list[TryRegion], keep: set[int]) -> int:
@@ -2543,9 +2562,24 @@ def _code_ref_plan(
     return plan
 
 
-def remove_annotations(bv: Any, *, delete_functions: bool = False) -> dict[str, int]:
-    """Remove every ``[exception-flow]`` comment line, the tags and code references, and optionally the created functions."""
+def remove_annotations(bv: Any, *, delete_functions: bool = False, progress: Progress | None = None) -> dict[str, int]:
+    """Remove every ``[exception-flow]`` comment line, the tags and code references, and optionally the created functions.
+
+    Counts only what was there. Cancelling through ``progress`` rolls the
+    removal back (one undo step) and returns ``{"cancelled": 1}``.
+    """
+    progress = progress or Progress()
     removed = {"comments": 0, "tags": 0, "code refs": 0, "functions": 0, "names": 0}
+    steps = 0
+
+    def tick(label: str) -> None:
+        nonlocal steps
+        steps += 1
+        if steps % APPLY_PROGRESS_EVERY == 0:
+            progress.update(f"Exception Flow: removing {label}...")
+            if progress.cancelled:
+                raise _Cancelled
+
     record = _applied_record(bv)
     try:
         previous = load_recovery(bv)
@@ -2558,46 +2592,54 @@ def remove_annotations(bv: Any, *, delete_functions: bool = False) -> dict[str, 
         addresses |= {addr for addr, text in dict(bv.address_comments).items() if COMMENT_PREFIX in (text or "")}
     except Exception:
         pass
-    with _undo_group(bv):
-        for addr in sorted(addresses):
-            if _set_comment(bv, addr, []):
-                removed["comments"] += 1
-        for addr, tag_type in _tag_list(record):
-            _remove_tags(bv, addr, tag_type)
-            removed["tags"] += 1
-        for function_addr, from_addr, to_addr in _ref_list(record):
-            _remove_code_ref(bv, function_addr, from_addr, to_addr)
-            removed["code refs"] += 1
-        kept_functions = _int_list(record, "functions")
-        kept_symbols = _int_list(record, "symbols")
-        if delete_functions:
-            for addr in kept_symbols:
-                try:
-                    symbol = bv.get_symbol_at(addr)
-                    if symbol is not None:
-                        bv.undefine_user_symbol(symbol)
-                        removed["names"] += 1
-                except Exception:
-                    continue
-            for addr in kept_functions:
-                try:
-                    function = bv.get_function_at(addr)
-                    if function is not None:
-                        bv.remove_user_function(function)
-                        removed["functions"] += 1
-                except Exception:
-                    continue
-            kept_functions, kept_symbols = [], []
-        bv.store_metadata(
-            METADATA_APPLIED,
-            json.dumps({"version": STATE_VERSION, "comments": [], "tags": [], "functions": kept_functions,
-                        "symbols": kept_symbols, "code_refs": []}),  # fmt: skip
-        )
-        if previous is not None:
-            for key in [key for key in previous.stats if key.startswith("applied ")]:
-                del previous.stats[key]
-            previous.note("The annotations of this run were removed (Remove Annotations).")
-            store_recovery(bv, previous)
+    try:
+        with _undo_group(bv):
+            for addr in sorted(addresses):
+                tick("comments")
+                if _set_comment(bv, addr, []):
+                    removed["comments"] += 1
+            for addr, tag_type in _tag_list(record):
+                tick("tags")
+                if _remove_tags(bv, addr, tag_type):
+                    removed["tags"] += 1
+            for function_addr, from_addr, to_addr in _ref_list(record):
+                tick("code references")
+                if _remove_code_ref(bv, function_addr, from_addr, to_addr):
+                    removed["code refs"] += 1
+            kept_functions = _int_list(record, "functions")
+            kept_symbols = _int_list(record, "symbols")
+            if delete_functions:
+                for addr in kept_symbols:
+                    tick("names")
+                    try:
+                        symbol = bv.get_symbol_at(addr)
+                        if symbol is not None:
+                            bv.undefine_user_symbol(symbol)
+                            removed["names"] += 1
+                    except Exception:
+                        continue
+                for addr in kept_functions:
+                    tick("functions")
+                    try:
+                        function = bv.get_function_at(addr)
+                        if function is not None:
+                            bv.remove_user_function(function)
+                            removed["functions"] += 1
+                    except Exception:
+                        continue
+                kept_functions, kept_symbols = [], []
+            bv.store_metadata(
+                METADATA_APPLIED,
+                json.dumps({"version": STATE_VERSION, "comments": [], "tags": [], "functions": kept_functions,
+                            "symbols": kept_symbols, "code_refs": []}),  # fmt: skip
+            )
+            if previous is not None:
+                for key in [key for key in previous.stats if key.startswith("applied ")]:
+                    del previous.stats[key]
+                previous.note("The annotations of this run were removed (Remove Annotations).")
+                store_recovery(bv, previous)
+    except _Cancelled:
+        return {"cancelled": 1}
     return removed
 
 

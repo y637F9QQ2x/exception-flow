@@ -255,3 +255,42 @@ def test_parsers_raise_only_parse_error_by_contract():
                 assert not (isinstance(node.type, ast.Name) and node.type.id in {"Exception", "BaseException"}), (
                     f"{_rel(path)}:{node.lineno} catches everything"
                 )
+
+
+_CLOCKS = {"monotonic", "process_time", "perf_counter", "time", "monotonic_ns", "process_time_ns", "perf_counter_ns"}
+
+
+def _unguarded_clock_asserts(tree: ast.AST) -> list[int]:
+    """Lines of asserts that read a clock outside an ``if`` on ``EXCEPTION_FLOW_PERF``."""
+    found: list[int] = []
+
+    def reads_clock(node: ast.AST) -> bool:
+        return any(isinstance(sub, ast.Attribute) and sub.attr in _CLOCKS and isinstance(sub.value, ast.Name)
+                   and sub.value.id == "time" for sub in ast.walk(node))  # fmt: skip
+
+    def visit(node: ast.AST, guarded: bool) -> None:
+        if isinstance(node, ast.Assert) and not guarded and reads_clock(node):
+            found.append(node.lineno)
+        if isinstance(node, ast.If) and "EXCEPTION_FLOW_PERF" in ast.dump(node.test):
+            for child in node.body:
+                visit(child, True)
+            for child in node.orelse:
+                visit(child, guarded)
+            return
+        for child in ast.iter_child_nodes(node):
+            visit(child, guarded)
+
+    visit(tree, False)
+    return found
+
+
+def test_the_guard_check_finds_clock_asserts():
+    bare = ast.parse("import time\nstarted = time.monotonic()\nassert time.monotonic() - started < 30\n")
+    gated = ast.parse('import os, time\nif os.environ.get("EXCEPTION_FLOW_PERF"):\n    assert time.process_time() < 30\n')
+    assert _unguarded_clock_asserts(bare) == [3] and _unguarded_clock_asserts(gated) == []
+
+
+@pytest.mark.parametrize("path", TEST_FILES, ids=_rel)
+def test_no_elapsed_time_assert_runs_by_default(path):
+    # Shared CI runners under coverage are several times slower: timing checks are opt-in (EXCEPTION_FLOW_PERF).
+    assert _unguarded_clock_asserts(_tree(path)) == [], _rel(path)

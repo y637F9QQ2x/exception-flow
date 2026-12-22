@@ -451,13 +451,20 @@ class _RemoveTask(bn.BackgroundTaskThread):
         self.created = created
         self.removed: dict[str, int] | None = None
 
+    def _set_progress(self, text: str) -> None:
+        self.progress = text
+
     def run(self) -> None:
         try:
-            if self.cancelled:  # cancelled before it started; once started, the removal (one undo step) completes
+            if self.cancelled:  # cancelled before it started
                 bn.log_warn(f"{TITLE}: removal cancelled; nothing was changed")
                 return
-            removed = adapter.remove_annotations(self.bv, delete_functions=self.delete_functions)
+            progress = adapter.Progress(self._set_progress, lambda: bool(self.cancelled))
+            removed = adapter.remove_annotations(self.bv, delete_functions=self.delete_functions, progress=progress)
             self.removed = removed
+            if removed.get("cancelled"):  # the removal is one undo step, rolled back as a whole
+                bn.log_warn(f"{TITLE}: removal cancelled; the changes were rolled back")
+                return
             kept = "" if self.delete_functions or not self.created else f"; kept the {self.created} created function(s)"
             bn.log_info(
                 f"{TITLE}: removed comments at {removed['comments']} address(es), {removed['tags']} tag(s), "

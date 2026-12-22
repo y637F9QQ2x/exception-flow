@@ -56,9 +56,10 @@ CLASS_METHODS = {
                                       "get_sections_at", "get_segment_at", "get_function_at", "get_functions_containing",
                                       "get_code_refs", "relocations_at", "remove_user_data_tags_of_type",
                                       "remove_user_function", "add_tag", "create_tag_type", "get_tag_type",
-                                      "create_user_function", "add_function", "update_analysis"],
+                                      "create_user_function", "add_function", "update_analysis", "get_tags_at",
+                                      "get_code_refs_from"],
     ("function.py", "Function"): ["get_reg_value_at", "add_tag", "remove_user_address_tags_of_type", "add_user_code_ref",
-                                  "remove_user_code_ref"],
+                                  "remove_user_code_ref", "get_tags_at"],
     ("types.py", "Symbol"): ["__init__"],
 }  # fmt: skip
 CLASS_ATTRIBUTES = {
@@ -72,6 +73,8 @@ CLASS_ATTRIBUTES = {
     ("filemetadata.py", "FileMetadata"): ["filename", "session_id"],
     ("types.py", "CoreSymbol"): ["name", "full_name", "short_name", "address", "type"],
     ("plugin.py", "BackgroundTask"): ["progress", "cancelled"],
+    ("binaryview.py", "Tag"): ["type"],
+    ("binaryview.py", "TagType"): ["name"],
 }  # fmt: skip
 ENUMS = ["Endianness", "MessageBoxButtonResult", "MessageBoxButtonSet", "MessageBoxIcon", "SymbolType", "SymbolBinding",
          "SettingsScope", "SectionSemantics", "RegisterValueType"]  # fmt: skip
