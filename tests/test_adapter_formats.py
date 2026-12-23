@@ -626,8 +626,9 @@ def test_x86_neither_eh3_nor_eh4_and_nothing_found_note():
     view.write(0x401300, b"\x68" + struct.pack("<I", 0x41D000) + b"\x68" + struct.pack("<I", 0x401380) + b"\x64\xa1" + bytes(4))
     result = adapter.collect(view)
     assert result.stats["x86 registrations without a scope table"] == 1 and result.errors == []
-    assert ("1 SEH registration(s) push something that is neither an EH3 nor an EH4 scope table (at 0x401300); "
-            "they were skipped.") in result.notes  # fmt: skip
+    skipped = ("1 SEH registration(s) push something that is neither an EH3 nor an EH4 scope table (at 0x401300); "
+               "they were skipped.")  # fmt: skip
+    assert skipped in result.notes and result.is_warning(skipped)  # dropped data is logged as a warning
     bare = bn.FakeBinaryView(bytes(0x2000), start=0x400000, view_type="PE", arch=ef_views.X86, image_base=0x400000,
                              segments=[bn.FakeSegment(0x400000, 0x2000, executable=True)])  # fmt: skip
     result = adapter.collect(bare)
@@ -1235,6 +1236,7 @@ def test_limits_that_cut_the_work_are_reported(monkeypatch):
     cut = adapter.collect(ef_views.elf_x64())
     assert cut.stats["LSDAs cut at the handler limit"] == 1
     assert "Only the first 1 handlers of each LSDA were examined (limit)." in cut.notes
+    assert cut.is_warning("Only the first 1 handlers of each LSDA were examined (limit).")
 
 
 def test_x86_site_limit_holds_across_segments(monkeypatch):

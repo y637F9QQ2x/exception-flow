@@ -173,6 +173,8 @@ class Recovery:
     """The notes that say a limit cut the work or data was dropped (in memory only; not stored)."""
     notes_dropped: int = 0
     """Notes that did not fit (see :meth:`note`)."""
+    _dropped: set[str] = field(default_factory=set, repr=False, compare=False)
+    """The distinct notes counted in :attr:`notes_dropped` (in memory only; not stored)."""
 
     def bump(self, key: str, count: int = 1) -> None:
         self.stats[key] = self.stats.get(key, 0) + count
@@ -185,24 +187,27 @@ class Recovery:
     def note(self, text: str, *, explains: bool = False, warn: bool = False) -> None:
         """Keep ``text`` (once) in :attr:`notes`.
 
-        At most :data:`MAX_NOTES` notes are kept; ``warn`` notes (a limit cut
-        the work or data was dropped) have :data:`MAX_NOTES` more places of
-        their own, so a limit is not hidden behind ordinary notes.  Notes that
-        do not fit are counted in a last "N further note(s) not shown." line.
+        At most :data:`MAX_NOTES` ordinary notes are kept, and ``warn`` notes
+        (a limit cut the work or data was dropped) have :data:`MAX_NOTES`
+        places of their own, so neither kind is hidden behind the other.  Notes
+        that do not fit are counted once each in a last "N further note(s) not
+        shown." line.
         """
         self.explained = self.explained or explains
-        if text in self.notes:
-            return
         if warn:
             self.warnings.add(text)
+        if text in self.notes or text in self._dropped:
+            return
         trailer = _more_notes(self.notes_dropped) if self.notes_dropped else None
         kept = len(self.notes) - (1 if trailer is not None else 0)
-        if kept < (2 * MAX_NOTES if warn else MAX_NOTES):
+        same_kind = sum(1 for kept_note in self.notes[:kept] if (kept_note in self.warnings) == warn)
+        if same_kind < MAX_NOTES and kept < 2 * MAX_NOTES:
             if trailer is None:
                 self.notes.append(text)
             else:
                 self.notes.insert(kept, text)
             return
+        self._dropped.add(text)
         self.notes_dropped += 1
         if trailer is not None:
             self.notes.pop()
@@ -1458,7 +1463,8 @@ def _collect_pe_x86(bv: Any, options: Options, result: Recovery, progress: Progr
         listed = ", ".join(f"{addr:#x}" for addr in unmatched[:MAX_UNRECOGNISED_LISTED])
         result.note(
             f"{len(unmatched)} SEH registration(s) push something that is neither an EH3 nor an EH4 scope table "
-            f"(at {listed}); they were skipped."
+            f"(at {listed}); they were skipped.",
+            warn=True,
         )
     approximate = sum(1 for region in result.regions if region.approximate)
     if approximate:
@@ -1842,7 +1848,7 @@ def _lsda_regions(
 
 def _note_lsda_cut(result: Recovery) -> None:
     result.bump("LSDAs cut at the handler limit")
-    result.note(f"Only the first {recover.MAX_LSDA_HANDLERS} handlers of each LSDA were examined (limit).")
+    result.note(f"Only the first {recover.MAX_LSDA_HANDLERS} handlers of each LSDA were examined (limit).", warn=True)
 
 
 def _personality_ok(name: str | None, where: str, result: Recovery) -> bool:

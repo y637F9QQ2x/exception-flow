@@ -152,6 +152,18 @@ def test_limit_notes_are_logged_as_warnings(commands, monkeypatch):
     assert not bn.log.find("info", "Only the first 1 code references")
 
 
+def test_lsda_handler_limit_note_is_logged_as_a_warning(commands, monkeypatch):
+    from exception_flow.core import recover
+
+    regions_from_lsda = recover.regions_from_lsda
+    monkeypatch.setattr(recover, "MAX_LSDA_HANDLERS", 1)
+    monkeypatch.setattr(recover, "regions_from_lsda", lambda lsda, **kwargs: regions_from_lsda(lsda, max_handlers=1, **kwargs))
+    task = commands[PREVIEW]["action"](ef_views.elf_x64())
+    note = "Only the first 1 handlers of each LSDA were examined (limit)."
+    assert note in task.result.notes and task.result.is_warning(note)
+    assert bn.log.find("warn", f"Exception Flow: {note}") and not bn.log.find("info", note)
+
+
 def test_second_run_is_refused_while_one_is_running(commands, monkeypatch):
     view = ef_views.pe_x64_fh4()
     plugin._RUNNING.add(plugin._view_key(view))

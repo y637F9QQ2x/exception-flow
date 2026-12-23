@@ -528,6 +528,40 @@ def test_notes_keep_room_for_limits_and_count_the_rest():
     assert fresh.notes[-1] == "Only the first 10 tags of 12 were examined (limit)." and fresh.notes_dropped == 0
 
 
+def test_a_repeated_dropped_note_is_counted_once():
+    result = adapter.Recovery()
+    for index in range(adapter.MAX_NOTES):
+        result.note(f"n{index}")
+    for _ in range(5):
+        result.note("late")
+    assert result.notes_dropped == 1 and result.notes[-1] == "1 further note(s) not shown."
+    assert len(result.notes) == adapter.MAX_NOTES + 1
+    result.note("later")
+    assert result.notes_dropped == 2 and result.notes[-1] == "2 further note(s) not shown."
+
+
+def test_a_note_repeated_with_warn_becomes_a_warning():
+    result = adapter.Recovery()
+    result.note("x")
+    assert not result.is_warning("x")
+    result.note("x", warn=True)
+    assert result.is_warning("x") and result.notes == ["x"]
+
+
+def test_limit_notes_recorded_first_leave_room_for_ordinary_notes():
+    result = adapter.Recovery()
+    for index in range(adapter.MAX_NOTES + 5):
+        result.note(f"cap {index}", warn=True)
+    assert result.notes_dropped == 5 and len(result.notes) == adapter.MAX_NOTES + 1
+    for index in range(adapter.MAX_NOTES):
+        result.note(f"n{index}", explains=index == 0)
+    assert result.notes_dropped == 5 and len(result.notes) == 2 * adapter.MAX_NOTES + 1
+    assert result.notes[adapter.MAX_NOTES : 2 * adapter.MAX_NOTES] == [f"n{index}" for index in range(adapter.MAX_NOTES)]
+    assert result.explained is True and result.notes[-1] == "5 further note(s) not shown."
+    result.note("one too many")
+    assert result.notes_dropped == 6 and len(result.notes) == 2 * adapter.MAX_NOTES + 1
+
+
 def test_dropped_regions_and_stored_notes_are_warnings(monkeypatch):
     monkeypatch.setattr(adapter, "MAX_COLLECTED_REGIONS", 2)
     result = adapter.Recovery()
