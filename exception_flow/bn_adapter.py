@@ -2209,7 +2209,7 @@ def _label(handler: Any) -> str:
     }[handler.kind]
 
 
-_ONE_LINE = re.compile(r"[\x00-\x1f\x7f-\x9f  ]")
+_ONE_LINE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
 def _one_line(text: str) -> str:

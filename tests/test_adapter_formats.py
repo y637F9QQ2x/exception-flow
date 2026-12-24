@@ -1484,7 +1484,7 @@ def test_stored_state_is_versioned():
 
 def test_names_with_line_breaks_stay_on_one_comment_line():
     view = ef_views.pe_x64_fh4()
-    odd = "A\nB\rC\x85D E\x0bF"
+    odd = "A\nB\rC\x85D\u2028E\x0bF"
     region = TryRegion(B + 0x1203, B + 0x1210, [Handler(B + 0x184A8, "catch", odd)], "msvc-fh4", B + FH4_KAT_CXX, 1)
     view.set_comment_at(B + 0x1203, "user note")
     for _ in range(2):  # a second run must find and replace every line of the first

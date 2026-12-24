@@ -134,7 +134,7 @@ def test_fh3_type_names():
     assert second.type_rtti_name == "" and second.is_catch_all
     image = fh3_x86()
     image[0x200 + 8 : 0x200 + 12] = b"\xff\xfe.?"
-    assert parse_funcinfo(image, 0, base=BASE).try_blocks[0].handlers[0].type_rtti_name.startswith("�")
+    assert parse_funcinfo(image, 0, base=BASE).try_blocks[0].handlers[0].type_rtti_name.startswith("\ufffd")
     image = fh3_x86()
     image[0x200 + 8 :] = b"A" * (len(image) - 0x208)  # unterminated
     assert parse_funcinfo(image, 0, base=BASE).try_blocks[0].handlers[0].type_rtti_name is None
