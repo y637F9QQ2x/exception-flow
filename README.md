@@ -21,7 +21,7 @@ Binary Ninja build 10601 or newer with Python 3 and no other packages.
    blocks are read from the analysed code).
 2. Run **Plugins > Exception Flow > Recover Exception Handlers**. It runs in the
    background (the progress is in the status bar and it can be cancelled), then
-   annotates the view as one undoable action and opens a report.
+   annotates the view and opens a report.
    **Recover Exception Handlers (Report Only)** shows the same report without
    changing anything; its result is kept in memory (not in the view), so Show
    Last Report and Export Regions use it until the next Recover run. Only one
@@ -54,43 +54,50 @@ functions Exception Flow created should be deleted too.
 
 ### How the tables are found
 
-* **PE x64/ARM64**: the exception table is taken from the PE data directory
-  (so merged or renamed sections and dumps work), falling back to the `.pdata`
-  section. Every entry is decoded and each handler routine is identified, in this
-  order: by its symbol name, also through `jmp [import]`, `jmp rel32` and ARM64
-  `adrp`/`ldr`/`br` thunks; by the routine it calls or jumps to (for example
-  `__GSHandlerCheck_SEH` forwarding to `__C_specific_handler`); and, when it has
-  no usable name (a stripped image with a static CRT), by the tables its users
-  hold: each function's handler data is read as a C scope table, `FuncInfo4`,
-  `FuncInfo` and GCC LSDA, every reading is checked against the function (ranges
-  and targets inside it, filters and handlers in code), and the reading most
-  functions agree on wins. `__GSHandlerCheck` (no EH tables) is recognised by its
-  code.
-* **PE x86**: the code is scanned for `push table; call helper`,
-  `push table; push handler` and `mov eax, FuncInfo; jmp ...` sequences. Handler
-  routines are known by name (`_except_handler3/4`, `__SEH_prolog4[_GS]`, VC7
-  `__SEH_prolog`, `__CxxFrameHandler3`, and the dynamic-CRT `_except_handler4`
-  stub that calls `_except_handler4_common`), from the SafeSEH table in the load
-  configuration, from their code (`__SEH_prolog4`-style helpers push their
-  handler and `fs:[0]`), or from an `fs:[0]` registration right after the push.
-  A `FuncInfo` is accepted by its magic number even when the jump target has no
-  name. Whether an unnamed table is EH3 or EH4 is decided by its layout. The
-  owner of a C++ table is the function that references its `__ehhandler$` stub.
-  Exact ranges come from following the stores to the try level or C++ state at
-  `[ebp-4]` across the function's basic blocks; the highest stored level also
-  settles the scope table's length.
-* **DWARF**: `.eh_frame` is parsed record by record; a malformed record is
-  reported and skipped, and FDEs listed in `.eh_frame_hdr` that the scan missed
-  are parsed individually. Files without section headers are handled through
-  `PT_GNU_EH_FRAME`. Pointer encodings `absptr`, `uleb128`, `udata2/4/8`,
-  `sleb128`, `sdata2/4/8`, `signed`, applied absolutely or `pcrel`, `textrel`,
-  `datarel`, `funcrel` or `aligned`, plus `omit`, are supported; the `datarel`
-  base is `_GLOBAL_OFFSET_TABLE_` (or `DT_PLTGOT`, `.got.plt`, `.got`), and the
-  bases used are listed in the report. Catch types are named from the symbols at
-  the type-table entries (following `DW.ref.` slots and relocations) or, in
-  stripped binaries, from the mangled name stored in the `std::type_info`
-  object, demangled. LSDAs of personality routines that do not use the GCC
-  layout (DMD, SjLj) are reported and skipped.
+#### PE x64 and ARM64
+
+The exception table is taken from the PE data directory (so merged or renamed
+sections and dumps work), falling back to the `.pdata` section. Every entry is
+decoded and each handler routine is identified, in this order: by its symbol
+name, also through `jmp [import]`, `jmp rel32` and ARM64 `adrp`/`ldr`/`br`
+thunks; by the routine it calls or jumps to (for example `__GSHandlerCheck_SEH`
+forwarding to `__C_specific_handler`); and, when it has no usable name (a
+stripped image with a static CRT), by the tables its users hold: each function's
+handler data is read as a C scope table, `FuncInfo4`, `FuncInfo` and GCC LSDA,
+every reading is checked against the function (ranges and targets inside it,
+filters and handlers in code), and the reading most functions agree on wins.
+`__GSHandlerCheck` (no EH tables) is recognised by its code.
+
+#### PE x86
+
+The code is scanned for `push table; call helper`, `push table; push handler`
+and `mov eax, FuncInfo; jmp ...` sequences. Handler routines are known by name
+(`_except_handler3/4`, `__SEH_prolog4[_GS]`, VC7 `__SEH_prolog`,
+`__CxxFrameHandler3`, and the dynamic-CRT `_except_handler4` stub that calls
+`_except_handler4_common`), from the SafeSEH table in the load configuration,
+from their code (`__SEH_prolog4`-style helpers push their handler and `fs:[0]`),
+or from an `fs:[0]` registration right after the push. A `FuncInfo` is accepted
+by its magic number even when the jump target has no name. Whether an unnamed
+table is EH3 or EH4 is decided by its layout. The owner of a C++ table is the
+function that references its `__ehhandler$` stub. Exact ranges come from
+following the stores to the try level or C++ state at `[ebp-4]` across the
+function's basic blocks; the highest stored level also settles the scope table's
+length.
+
+#### DWARF
+
+`.eh_frame` is parsed record by record; a malformed record is reported and
+skipped, and FDEs listed in `.eh_frame_hdr` that the scan missed are parsed
+individually. Files without section headers are handled through
+`PT_GNU_EH_FRAME`. Pointer encodings `absptr`, `uleb128`, `udata2/4/8`,
+`sleb128`, `sdata2/4/8`, `signed`, applied absolutely or `pcrel`, `textrel`,
+`datarel`, `funcrel` or `aligned`, plus `omit`, are supported; the `datarel`
+base is `_GLOBAL_OFFSET_TABLE_` (or `DT_PLTGOT`, `.got.plt`, `.got`), and the
+bases used are listed in the report. Catch types are named from the symbols at
+the type-table entries (following `DW.ref.` slots and relocations) or, in
+stripped binaries, from the mangled name stored in the `std::type_info` object,
+demangled. LSDAs of personality routines that do not use the GCC layout (DMD,
+SjLj) are reported and skipped.
 
 ## What it does with the results
 
@@ -136,9 +143,9 @@ commands are also in the right-click menu.
 | Parse Here > ARM .ARM.exidx Entry | an `.ARM.exidx` entry with its `.ARM.extab` entry and LSDA |
 
 Every Parse Here report prints virtual addresses (with the RVA where useful), so
-any value can be pasted into Go To. The handler routine is identified the same
-way Recover identifies it: by name, by what it calls or by the tables of the
-`.pdata` entries that use it (the report says which, for stripped binaries).
+any value can be pasted into Go To. The handler routine is identified as
+described under How the tables are found; for a stripped binary the report says
+which evidence was used.
 Parse Here, Show Exception Metadata for This Function and Remove Annotations
 run in the background like Recover; Remove Annotations is unavailable while a
 recovery runs on the view, and Recover while a removal runs.
@@ -150,17 +157,18 @@ routines that could not be identified, with their addresses, or x86 regions that
 cover a whole function), then counts per source, the statistics found and
 applied, and the regions grouped by function.
 
-* **Range** is the protected address range. *Whole function; exact range
-  unknown* marks x86 levels and try blocks whose code could not be analysed (the
-  x86 tables store no ranges); *table used at* marks a table that no function
-  owns.
-* **Scope** says what the number means: *scope #N* is the `__C_specific_handler`
-  scope record, *level N* the x86 try level, *state N* the MSVC C++ EH state (a
-  try block's lowest state, or the state an unwind action belongs to) and *call
-  site N* the LSDA call-site index.
-* **Handlers** lists, in match order, where control goes; *landing pad* is shown
-  when a DWARF catch clause was located behind its pad, *object at frame+N* is
-  the caught or destroyed object and *resumes at* the MSVC continuation address.
+* The Range column holds the protected address range. *Whole function; exact
+  range unknown* marks x86 levels and try blocks whose code could not be
+  analysed (the x86 tables store no ranges); *table used at* marks a table that
+  no function owns.
+* The Scope column says what the number means: *scope #N* is the
+  `__C_specific_handler` scope record, *level N* the x86 try level, *state N*
+  the MSVC C++ EH state (a try block's lowest state, or the state an unwind
+  action belongs to) and *call site N* the LSDA call-site index.
+* The Handlers column lists, in match order, where control goes; *landing pad*
+  is shown when a DWARF catch clause was located behind its pad, *object at
+  frame+N* is the caught or destroyed object and *resumes at* the MSVC
+  continuation address.
 
 The report shows up to 2000 regions; Export Regions saves all of them. The view
 keeps at most 200,000 regions of a run, so after the database is reopened Show
@@ -282,26 +290,36 @@ test suite runs without Binary Ninja against a fake API and includes:
   nothing but the parser's own `ParseError` is raised and that results are
   deterministic.
 
-All reads go through a bounds-checked reader, and the work is capped: the
-records of each table, chain depths and the records decoded for one table; the
-state runs the try blocks and unwind or scope chains of one MSVC table cover,
-the action records the call sites of one LSDA reference and the
-exception-specification entries it holds; demangled names (4096 characters);
-the regions one run collects (500,000), their handler entries (2,000,000) and
-the characters of the type and personality names they refer to (67,108,864;
-the rest are dropped with a note); the landing pads of one LSDA searched for catch
-blocks (4096); and
-the size of the PE image and of the DWARF, Mach-O and EHABI sections that are
-read (Maximum Image Size). Applying a result is capped as well: comments on at
-most 100,000 addresses, 16 lines per comment, 100,000 tags and 50,000 code
-references. The view stores at most 200,000 regions of a run and the report
-lists at most 200 problems and 40 notes, plus 40 more for notes about limits
-(the rest are counted in a "further note(s) not shown" line); notes about a
-limit are also logged as warnings. Parse Here shows at most 256 rows per table
-and 2000 lines per structure, and Show Exception Metadata stops decoding at
-20,000 report lines. Code is scanned in 1 MiB windows, and a running
-recovery checks for cancellation between tables. The plugin makes no network
-connections, starts no processes and evaluates no data as code.
+All reads go through a bounds-checked reader, and the work is capped. Caps
+apply to the records of each table, chain depths and the records decoded for
+one table, as well as the state runs that the try blocks and unwind or scope
+chains of one MSVC table cover, the action records that the call sites of one
+LSDA refer to, and the exception-specification entries that LSDA holds. The
+other limits:
+
+| Limit | Value |
+|---|---|
+| Demangled name length | 4096 characters |
+| Regions one run collects | 500,000 |
+| Handler entries of those regions | 2,000,000 |
+| Characters of the type and personality names those regions refer to | 67,108,864 (the rest are dropped with a note) |
+| Landing pads of one LSDA searched for catch blocks | 4096 |
+| Size of the PE image and of the DWARF, Mach-O and EHABI sections that are read | the Maximum Image Size setting |
+| Comments when a result is applied | 100,000 addresses, 16 lines per comment |
+| Tags when a result is applied | 100,000 |
+| Code references when a result is applied | 50,000 |
+| Regions of a run stored in the view | 200,000 |
+| Problems listed in the report | 200 |
+| Notes listed in the report | 40, plus 40 more for notes about limits (the rest are counted in a "further note(s) not shown" line) |
+| Parse Here rows per table | 256 |
+| Parse Here lines per structure | 2000 |
+| Report lines after which Show Exception Metadata stops decoding | 20,000 |
+| Code scan window | 1 MiB |
+
+Notes about a limit are also logged as warnings. A running recovery checks
+for cancellation between tables. `tests/test_engineering_rules.py` checks that
+the plugin imports no network or process modules (`socket`, `subprocess`,
+`urllib`, `http` and others) and calls no `eval`, `exec` or `compile`.
 
 Run the tests as CI does, from the repository root (Python 3.10 or newer):
 
