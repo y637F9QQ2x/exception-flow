@@ -1998,7 +1998,7 @@ def _note_locator(locator: _CatchLocator, result: Recovery) -> None:
     if locator.missing:
         result.note(
             f"{locator.missing} landing pad(s) are not inside any analysed function, so their catch blocks were not "
-            "located; with 'Make Handlers Reachable' on they become functions - run Recover again afterwards."
+            "located; with 'Make Handlers Reachable' on they become functions, so run Recover again afterwards."
         )
 
 

@@ -8,9 +8,9 @@ them.  Two kinds of evidence identify them anyway:
 * **structure** (:func:`infer_handler_kind`): every function that registers
   a given handler routine stores the same kind of table in its handler data.
   Each candidate reading (C scope table, ``FuncInfo4``, ``FuncInfo``, GCC
-  LSDA) is checked against the function it belongs to - protected ranges,
+  LSDA) is checked against the function it belongs to: protected ranges,
   ``__except`` targets and IP-to-state entries must lie inside that function,
-  filters, ``__finally`` blocks and catch handlers must be code - and the
+  and filters, ``__finally`` blocks and catch handlers must be code.  The
   reading most functions agree on wins;
 * **code patterns** (:func:`seh_prolog_handler`, :func:`stub_start`): the x86
   ``__SEH_prolog4``/``__SEH_prolog`` helpers start by pushing their handler

@@ -156,7 +156,7 @@ def scan_x86_sites(
     * ``push table; push handler`` (``68 imm32 68 imm32``), the handler known or a
       candidate, or followed by an ``fs:[0]`` access that installs it;
     * ``mov eax, FuncInfo`` followed by ``jmp rel32``, ``jmp rel8`` or ``jmp [slot]``
-      to ``__CxxFrameHandler3`` - or to anything when ``funcinfo_at`` confirms the
+      to ``__CxxFrameHandler3``, or to any target when ``funcinfo_at`` confirms the
       FuncInfo magic number.
 
     The code is searched in windows (:func:`windowed_matches`); ``cancelled()``
@@ -347,8 +347,8 @@ def classify_x86_handler_name(name: str | None) -> str:
     ``eh3`` (``_except_handler3``, VC7 ``__SEH_prolog``), ``eh4``
     (``_except_handler4``, ``__SEH_prolog4[_GS]``), ``cxx3``
     (``__CxxFrameHandler3``), ``eh4_common`` (``_except_handler4_common``, the
-    dynamic-CRT routine that the local ``_except_handler4`` stub calls - the
-    stub, not this routine, is what functions register) or ``unknown``.
+    dynamic-CRT routine that the local ``_except_handler4`` stub calls; functions
+    register the stub, not this routine) or ``unknown``.
     """
     base = normalize_symbol_name(name)
     if base in ("except_handler3", "seh_prolog"):
@@ -539,7 +539,7 @@ def regions_from_scope_entries(
     x86 tables carry no address ranges.  With ``runs`` (the try-level runs of
     the owning function, see :func:`.flow.propagate_states`) each level gets
     the code where it or a level it encloses is active, as nested scope chains
-    work.  Without them - or for a level the code never enters - the level is
+    work.  Without them, or for a level the code never enters, the level is
     attributed to the whole function and flagged ``approximate``;
     ``unattributed`` tables get the empty range of the instruction using them.
     Raises :class:`ParseError` when the levels would cover more than

@@ -1,4 +1,4 @@
-"""Seeded fuzzing: every parser either succeeds or raises ParseError - nothing else, deterministically.
+"""Seeded fuzzing: every parser either succeeds or raises ParseError (nothing else), deterministically.
 
 Each parser gets at least 2000 inputs from ``random.Random(42)``: random bytes plus
 mutations (bit flips, boundary values, truncation, insertion, duplication) of
